@@ -38,9 +38,14 @@
     "runArgs": [
         "--env-file", ".devcontainer/devcontainer.env"
     ],
-    "remoteEnv": {},
+    "containerEnv": {
+        "DSE_SDP_DIR": "${containerWorkspaceFolder}"
+    },
+    "remoteEnv": {
+        "PATH": "/home/vscode/.local/bin:${containerEnv:PATH}"
+    },
     "onCreateCommand": [],
-    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install || true && cd lsp && make install",
+    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
     "forwardPorts": [3001],
     "portsAttributes": {
         "2159": {

@@ -1,6 +1,13 @@
 
+# ModelC version (and matching Simer image) default to the version pinned in the repo Makefile.
+if [ -z "${DSE_MODELC_VERSION:-}" ] && [ -f "${DSE_SDP_DIR:-}/Makefile" ]; then
+    DSE_MODELC_VERSION=$(sed -n 's/^export DSE_MODELC_VERSION ?= *//p' "$DSE_SDP_DIR/Makefile")
+    export DSE_MODELC_VERSION
+fi
+export DSE_SIMER_IMAGE="${DSE_SIMER_IMAGE:-ghcr.io/boschglobal/dse-simer:${DSE_MODELC_VERSION:-latest}}"
+
 function dse-builder() {
-    ( if test -f "$1"; then cd $(dirname "$1"); fi && docker run -it --user $(id -u):$(id -g) --rm -e AR_USER -e AR_TOKEN -e GHE_USER -e GHE_TOKEN -e GHE_PAT -v $(pwd):/workdir $BUILDER_IMAGE "$@"; )
+    ( if test -f "$1"; then cd $(dirname "$1"); fi && docker run -it --user $(id -u):$(id -g) --rm -e AR_USER -e AR_TOKEN -e GHE_USER -e GHE_TOKEN -e GHE_PAT -v $(pwd):/workdir $DSE_BUILDER_IMAGE "$@"; )
 }
 export -f dse-builder
 

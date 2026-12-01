@@ -42,7 +42,7 @@ RUN set -eux; \
 
 # Install Go Binaries
 # ===================
-COPY .devcontainer/.bash_aliases /home/codespace/.bash_aliases
+COPY --chown=vscode:vscode .devcontainer/.bash_aliases /home/vscode/.bash_aliases
 COPY --from=go /usr/local/bin/testscript /usr/local/bin/testscript
 COPY --from=go /usr/local/bin/task /usr/local/bin/task
 

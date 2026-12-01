@@ -67,9 +67,11 @@ Start a Codespace, then run the following commands in the terminal.
 ```bash
 # Check your environment.
 $ dse-env
-DSE_MODELC_VERSION=2.1.30
+DSE_BUILDER_IMAGE=ghcr.io/boschglobal/dse-builder:latest
+DSE_MODELC_VERSION=2.4.1
 DSE_REPORT_IMAGE=ghcr.io/boschglobal/dse-report:latest
-DSE_SIMER_IMAGE=ghcr.io/boschglobal/dse-simer:latest
+DSE_SDP_DIR=/workspaces/dse.sdp
+DSE_SIMER_IMAGE=ghcr.io/boschglobal/dse-simer:2.4.1
 
 # Setup the examples (will download ModelC examples).
 $ make examples
