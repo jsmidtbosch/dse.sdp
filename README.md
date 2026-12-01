@@ -119,7 +119,6 @@ $ nvm install v22.15.0
 
 # Install prerequisites.
 $ sudo npm install -g vsce
-$ sudo npm install -g http-server
 $ sudo npm install -g typescript
 $ sudo apt install golang-go
 
@@ -208,7 +207,7 @@ For Docker CLI proxy configuration, see the [Docker proxy setup documentation](h
 Example:
 
 ```bash
-$ cat ~/.docker/config.json
+cat ~/.docker/config.json
 ```
 
 ## Additional Resources

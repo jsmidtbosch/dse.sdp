@@ -24,13 +24,17 @@ node_modules/.stamp: $(NPM_DEPS)
 	touch $@
 
 EXTENSION_NAME := dse.dse-1.0.0
+VSCE := $(if $(shell command -v vsce 2>/dev/null),vsce,npx --yes @vscode/vsce)
+
+# Binaries bundled into the extension by the vscode:prepublish script.
+.PHONY: bundled-tools
+bundled-tools:
+	$(MAKE) -C ../ast build
+	$(MAKE) -C ../graph build
+
 .PHONY: install
-install: build
-	@if ! command -v vsce >/dev/null 2>&1; then \
-		echo "Installing @vscode/vsce..."; \
-		npm install -g @vscode/vsce; \
-	fi
-	vsce package --out ./out/bin/dse.vsix
+install: build bundled-tools
+	$(VSCE) package --out ./out/bin/dse.vsix
 	$(MAKE) install-extension
 	@pip install matplotlib || true
 

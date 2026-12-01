@@ -1,8 +1,6 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { watch, writeFileSync } from "fs";
 import { exec } from "child_process";
-import * as http from "http";
 import {
   LanguageClient,
   LanguageClientOptions,
@@ -10,6 +8,7 @@ import {
   TransportKind,
 } from "vscode-languageclient/node";
 import * as fs from "fs";
+import { randomBytes } from "crypto";
 import { tmpdir } from "os";
 import { parse } from "./grammar/lib/parser/parsing";
 
@@ -20,27 +19,42 @@ interface Node {
   alias?: string;
   mime_type?: string;
   channel_name?: string;
+  model?: string;
+  arch?: string;
+  uid?: string;
+  external?: boolean;
+  details?: string[];
 }
 
 interface Link {
   source: number;
   target: number;
   type?: string;
+  alias?: string;
+}
+
+interface Stack {
+  name: string;
+  stacked: boolean;
+  sequential: boolean;
+  arch?: string;
+  models: number[];
 }
 
 const default_struct = {
   nodes: [] as Node[],
   links: [] as Link[],
+  stacks: [] as Stack[],
 };
 
+// Payload values are empty strings when the attribute is not set in the file.
+const payloadValue = (token: any): string | undefined => token?.value || undefined;
+
 let outJson = { ...default_struct };
-let port = 3001;  // dynamically assigned based on availability
-const basePort = 3001;  // Starting port for search
 let client: LanguageClient;
 let panel: vscode.WebviewPanel;
 let terminal: vscode.Terminal | undefined;
 let tmpterminal: vscode.Terminal | undefined;
-let httpServerProcess: any = null;
 const supportedExtensions = new Set<string>([".dse"]);
 const isCodespace = vscode.env.remoteName === "codespaces";
 const isRemoteSSH = !!process.env.SSH_CONNECTION; 
@@ -90,91 +104,53 @@ export function activate(context: vscode.ExtensionContext) {
     }
   });
 
-  let activeEditor = vscode.window.activeTextEditor;
   const extPath = vscode.extensions.getExtension("dse.dse")!.extensionPath;
 
-  if (isCodespace) {
-    generateContainerHTML(
-      path.join(extPath, "ast_dag", "ast.html"),
-      process.env.CODESPACE_NAME,
-    );
-  }
-  const switchPanel = async (isSideBySide: boolean) => {
-    await vscode.window.withProgress(
+  const switchPanel = (isSideBySide: boolean) => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.languageId !== "dse") {
+      return;
+    }
+    const document = editor.document;
+    const astDagUri = vscode.Uri.file(path.join(extPath, "ast_dag"));
+
+    panel?.dispose();
+    const currentPanel = vscode.window.createWebviewPanel(
+      "livePreview",
+      "DSE Live Preview",
+      isSideBySide ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active,
       {
-        location: vscode.ProgressLocation.Notification,
-        title: "Loading Live Preview",
-        cancellable: false,
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [astDagUri],
       },
-      async (progress) => {
-        activeEditor = vscode.window.activeTextEditor;
-        if (activeEditor && activeEditor.document.languageId === "dse") {
-          const filePath = activeEditor.document.uri.fsPath;
-
-          progress.report({ message: "Converting DSL to AST..." });
-          const convStatus = await dslToAstConvertion(filePath, extPath);
-
-          if (convStatus === true) {
-            progress.report({ message: "Starting HTTP server..." });
-            const status = await processAndServeFile(extPath);
-
-            if (status === true) {
-              progress.report({ message: "Opening preview panel..." });
-              panel?.dispose();
-              panel = vscode.window.createWebviewPanel(
-                "livePreview",
-                "DSE Live Preview",
-                isSideBySide
-                  ? vscode.ViewColumn.Beside // Open in the side-by-side panel
-                  : vscode.ViewColumn.Active, // Open in a single panel
-                {
-                  enableScripts: true,
-                  retainContextWhenHidden: false,
-                },
-              );
-
-              // Kill the server when the panel is disposed
-              panel.onDidDispose(() => {
-                console.log("[INFO] Panel closed, killing HTTP server on port " + port);
-                if (httpServerProcess) {
-                  httpServerProcess.kill();
-                  httpServerProcess = null;
-                } else {
-                  killProcess(port);
-                }
-              });
-
-              let url = "";
-              if (isCodespace) {
-                url = `https://${process.env.CODESPACE_NAME}-${port}.app.github.dev/ast.html?t=${new Date().getTime()}`;
-              } else {
-                url = `http://127.0.0.1:${port}/ast.html?t=${new Date().getTime()}`;
-              }
-              panel.webview.html = getWebviewContent(url);
-              let debounceTimer: NodeJS.Timeout;
-              const debounceDelay = 1000;
-              watch(filePath, async (eventType, filename) => {
-                if (eventType === "change") {
-                  const status = await dslToAstConvertion(filePath, extPath);
-                  if (status === true) {
-                    updateD3InputFile(extPath);
-                    clearTimeout(debounceTimer);
-                    debounceTimer = setTimeout(() => {
-                      const cacheBustedUrl = `${url}?t=${new Date().getTime()}`;
-                      panel.webview.html = getWebviewContent(cacheBustedUrl);
-                      panel.webview.postMessage("refresh");
-                    }, debounceDelay);
-                  }
-                }
-              });
-              vscode.window.showInformationMessage(
-                `Live View created. Listening changes in file ${filePath}`,
-              );
-            }
-          }
-        }
-      }
     );
+    panel = currentPanel;
+    currentPanel.webview.html = getPreviewContent(currentPanel.webview, astDagUri);
+
+    const update = () => {
+      currentPanel.webview.postMessage(buildPreviewMessage(document.getText()));
+    };
+    let debounceTimer: NodeJS.Timeout | undefined;
+    const subscriptions = [
+      // The webview asks for the first render once its script is loaded.
+      currentPanel.webview.onDidReceiveMessage((message) => {
+        if (message?.type === "ready") {
+          update();
+        }
+      }),
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        if (event.document !== document) {
+          return;
+        }
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(update, 400);
+      }),
+    ];
+    currentPanel.onDidDispose(() => {
+      clearTimeout(debounceTimer);
+      subscriptions.forEach((subscription) => subscription.dispose());
+    });
   };
 
   context.subscriptions.push(
@@ -919,311 +895,116 @@ async function openFile(filePath: string) {
   }
 }
 
-async function dslToAstConvertion(inFilePath: string, extPath: string) {
-  const astJsonOutputPath = path.join(extPath, "ast_dag", "ast.json");
+function buildPreviewMessage(text: string) {
   try {
-    const dslContent = fs.readFileSync(inFilePath, "utf8");
-    const astOutput = parse(dslContent);
-    fs.writeFileSync(astJsonOutputPath, JSON.stringify(astOutput), "utf8");
-    return true;
+    const ast = parse(text);
+    if (Array.isArray(ast)) {
+      const first = ast[0];
+      const line = first?.range ? `Line ${first.range.start.line + 1}: ` : "";
+      return { type: "error", message: `${line}${first?.message ?? "Syntax error"}` };
+    }
+    const graph = jsonFormatterD3(ast);
+    graph.nodes.sort((a, b) => a.id - b.id);
+    return { type: "graph", graph };
   } catch (error) {
-    console.error(`exec error: ${error}`);
-    return false;
+    return { type: "error", message: `Unable to build preview: ${error}` };
   }
 }
 
-async function processAndServeFile(extPath: string): Promise<boolean> {
-  updateD3InputFile(extPath);
-
-  // Kill any existing server process
-  if (httpServerProcess) {
-    httpServerProcess.kill();
-    httpServerProcess = null;
-  }
-
-  // Clean up lingering processes on current port
-  await killProcessOnPort(port);
-
-  // Find an available port (with fallback to basePort)
-  const availablePort = await findAvailablePort(basePort);
-  port = availablePort;
-  console.log(`[INFO] HTTP server will use port ${port}`);
-
-  const fileServePath = path.join(extPath, "ast_dag");
-  const file_serve_command = `http-server ${fileServePath} -p ${port} --cors`;
-
-  return new Promise<boolean>((resolve) => {
-    try {
-      httpServerProcess = exec(file_serve_command, (error, stdout, stderr) => {
-        if (error) {
-          console.error(`[ERROR] HTTP server failed: ${error.message}`);
-          return;
+function getPreviewContent(webview: vscode.Webview, astDagUri: vscode.Uri): string {
+  const scriptUri = (...segments: string[]) =>
+    webview.asWebviewUri(vscode.Uri.joinPath(astDagUri, ...segments));
+  const nonce = randomBytes(16).toString("base64");
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+    <title>Live Preview</title>
+    <style>
+        body {
+            background-color: white;
+            margin: 0;
         }
-        if (stderr && !stderr.includes("Hit CTRL-C") && !stderr.includes("Started HTTP server")) {
-          console.error(`[ERROR] HTTP server stderr: ${stderr}`);
+        #error {
+            display: none;
+            padding: 8px 12px;
+            background-color: #fdecea;
+            color: #b00020;
+            font: 13px sans-serif;
+            white-space: pre-wrap;
         }
-        if (stdout) {
-          console.log(`[INFO] HTTP server: ${stdout}`);
+        .node text {
+            font: 13px sans-serif;
+            pointer-events: none;
+            fill: #222;
         }
-      });
-
-      // Handle process exit
-      httpServerProcess.on('exit', (code: number) => {
-        console.log(`[INFO] HTTP server process exited with code ${code}`);
-        httpServerProcess = null;
-      });
-
-      // Delay to ensure server starts before checking
-      setTimeout(() => {
-        waitForHttpServer(port, 40, 250).then(resolve);
-      }, 500);
-    } catch (err) {
-      console.error(`[ERROR] Failed to start HTTP server: ${err}`);
-      resolve(false);
-    }
-  });
-}
-
-function isPortAvailable(portNum: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const server = require('net').createServer();
-
-    server.once('error', (err: any) => {
-      if (err.code === 'EADDRINUSE') {
-        resolve(false);
-      } else {
-        resolve(false);
-      }
-    });
-
-    server.once('listening', () => {
-      server.close();
-      resolve(true);
-    });
-
-    server.listen(portNum, '0.0.0.0');
-  });
-}
-
-async function findAvailablePort(startPort: number, maxAttempts: number = 10): Promise<number> {
-  let currentPort = startPort;
-
-  for (let i = 0; i < maxAttempts; i++) {
-    const available = await isPortAvailable(currentPort);
-    if (available) {
-      console.log(`[INFO] Port ${currentPort} is available`);
-      return currentPort;
-    }
-    console.log(`[INFO] Port ${currentPort} is in use, trying ${currentPort + 1}`);
-    currentPort++;
-  }
-
-  console.warn(`[WARN] Could not find available port within ${maxAttempts} attempts, using port ${currentPort}`);
-  return currentPort;
-}
-
-async function killProcessOnPort(portNum: number): Promise<void> {
-  const isWindows = process.platform === 'win32';
-  const isLinux = process.platform === 'linux';
-  const isMac = process.platform === 'darwin';
-
-  return new Promise((resolve) => {
-    if (isWindows) {
-      // Windows: use netstat and taskkill
-      exec(`netstat -ano | findstr :${portNum}`, (err, stdout) => {
-        if (err || !stdout) {
-          console.log(`[INFO] No process found on Windows port ${portNum}`);
-          resolve();
-          return;
+        .node text .strong {
+            font-weight: 600;
         }
-
-        const lines = stdout.split("\n").filter(line => line.includes(`:${portNum}`));
-        if (lines.length > 0) {
-          const parts = lines[0].trim().split(/\s+/);
-          const pid = parts[parts.length - 1];
-
-          if (pid && pid !== 'PID' && !isNaN(parseInt(pid))) {
-            console.log(`[INFO] Killing Windows process ${pid} on port ${portNum}`);
-            exec(`taskkill /PID ${pid} /F`, () => {
-              console.log(`[INFO] Process ${pid} terminated`);
-              resolve();
-            });
-            return;
-          }
+        .node text .sub {
+            font-size: 11px;
+            fill: #444;
         }
-        resolve();
-      });
-    } else if (isLinux || isMac) {
-      // Linux/macOS: use lsof
-      exec(`lsof -i :${portNum} -t 2>/dev/null || true`, (err, stdout) => {
-        if (!stdout || stdout.trim() === '') {
-          console.log(`[INFO] No process found on Linux/macOS port ${portNum}`);
-          resolve();
-          return;
+        .node text .meta {
+            font-size: 10.5px;
+            fill: #555;
         }
-
-        const pids = stdout.trim().split('\n').filter(pid => pid && !isNaN(parseInt(pid)));
-        if (pids.length > 0) {
-          console.log(`[INFO] Killing Linux/macOS processes on port ${portNum}: ${pids.join(', ')}`);
-          const killCmd = `kill -9 ${pids.join(' ')} 2>/dev/null || true`;
-          exec(killCmd, () => {
-            console.log(`[INFO] Processes terminated`);
-            resolve();
-          });
-          return;
+        .node {
+            cursor: grab;
         }
-        resolve();
-      });
-    } else {
-      console.log(`[WARN] Unsupported platform for port cleanup`);
-      resolve();
-    }
-  });
-}
-
-function waitForHttpServer(
-  portNum: number,
-  retries: number = 40,
-  delayMs: number = 250,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    const attempt = (retriesLeft: number) => {
-      const url = `http://127.0.0.1:${portNum}/input.json`;
-      http
-        .get(url, (response) => {
-          response.resume();
-          if (response.statusCode && response.statusCode >= 200 && response.statusCode < 500) {
-            console.log(`[INFO] HTTP server on port ${portNum} is ready`);
-            resolve(true);
-            return;
-          }
-          if (retriesLeft <= 0) {
-            console.error(`[ERROR] HTTP server on port ${portNum} not ready after retries`);
-            resolve(false);
-            return;
-          }
-          setTimeout(() => attempt(retriesLeft - 1), delayMs);
-        })
-        .on("error", (err) => {
-          if (retriesLeft <= 0) {
-            console.error(`[ERROR] Failed to connect to HTTP server on port ${portNum}: ${err.message}`);
-            resolve(false);
-            return;
-          }
-          setTimeout(() => attempt(retriesLeft - 1), delayMs);
-        });
-    };
-
-    attempt(retries);
-  });
-}
-
-function generateContainerHTML(
-  outputPath: string,
-  codespaceHost: string | undefined,
-) {
-  const url = `https://${codespaceHost}-${port}.app.github.dev/input.json`;
-  const htmlContent = `<!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <title>AST</title>
-        <style>
-            .node {
-                text-align: center;
-            }
-            .link {
-                stroke: #00000081;
-            }
-            .node text {
-                font: 14px sans-serif;
-                pointer-events: none;
-                color: black;
-            }
-            svg {
-                padding: 10px;
-            }
-        </style>
-    </head>
-    <body>
-        <div class="tree-container">
-            <svg></svg>
-        </div>
-        <script src="https://d3js.org/d3.v6.min.js"></script>
-        <script type="text/javascript" src="./ast.js?v=${new Date().getTime()}" codespace_url="${url}"></script>
-    </body>
-    </html>`;
-  fs.writeFileSync(outputPath, htmlContent, "utf8");
-}
-
-function getWebviewContent(url: string): string {
-  return `
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Live Preview</title>
-            <style>
-                html, body {
-                    height: 100%;
-                    margin: 0;
-                    padding: 0;
-                    display: flex;
-                    justify-content: flex-start;
-                    align-items: flex-start;
-                    flex-direction: column;
-                }
-                iframe {
-                    width: 100%;
-                    height: calc(100% - 40px);
-                    border: none;
-                    background-color:white;
-                    overflow-x: hidden;
-                }
-            </style>
-        </head>
-        <body>
-            <iframe id="livePreviewIframe" src="${url}?t=${new Date().getTime()}"></iframe>
-            <script>
-                const vscode = acquireVsCodeApi();
-
-                function refreshIframe() {
-                    const iframe = document.getElementById('livePreviewIframe');
-                    if (iframe) {
-                        iframe.src = "${url}?t=" + new Date().getTime(); // Force reload by appending timestamp
-                    }
-                }
-
-                // Listen for messages from the extension
-                window.addEventListener('message', event => {
-                    if (event.data === 'refresh') {
-                        refreshIframe();
-                    }
-                });
-
-                window.addEventListener('resize', function () {
-                    const iframe = document.querySelector('iframe');
-                    if (iframe) {
-                        iframe.style.width = window.innerWidth + 400 + 'px';
-                        iframe.style.height = window.innerHeight - 40 + 'px';
-                    }
-                });
-
-                window.dispatchEvent(new Event('resize'));
-            </script>
-
-        </body>
-        </html>
-    `;
-}
-
-function killProcess(portNum: number) {
-  // Deprecated: Use killProcessOnPort instead
-  killProcessOnPort(portNum).catch(err => {
-    console.log(`[INFO] Could not kill process on port ${portNum}`);
-  });
+        .edge-label {
+            font: 11px sans-serif;
+            fill: #3b4a5a;
+            paint-order: stroke;
+            stroke: #fff;
+            stroke-width: 4px;
+            stroke-linejoin: round;
+            pointer-events: none;
+        }
+        .divider-label {
+            font: 12px sans-serif;
+            fill: #6b7785;
+        }
+        svg {
+            display: block;
+            margin: 0 auto;
+            padding: 10px;
+            overflow: visible;
+        }
+        #details {
+            position: sticky;
+            bottom: 0;
+            padding: 8px 14px;
+            background-color: #f5f7fa;
+            border-top: 1px solid #c5cdd8;
+            color: #222;
+            font: 12.5px sans-serif;
+            min-height: 20px;
+        }
+        #details .title {
+            font-weight: 600;
+            margin-bottom: 2px;
+        }
+        #details .hint {
+            color: #6b7785;
+        }
+        #details .row {
+            color: #333;
+        }
+    </style>
+</head>
+<body>
+    <div id="error"></div>
+    <div class="tree-container">
+        <svg></svg>
+    </div>
+    <div id="details"></div>
+    <script nonce="${nonce}" src="${scriptUri("node_modules", "d3", "dist", "d3.min.js")}"></script>
+    <script nonce="${nonce}" src="${scriptUri("ast.js")}"></script>
+</body>
+</html>`;
 }
 
 function jsonFormatterD3(json_data: any): typeof default_struct {
@@ -1232,6 +1013,7 @@ function jsonFormatterD3(json_data: any): typeof default_struct {
     if (json_data !== undefined) {
       outJson.nodes = [];
       outJson.links = [];
+      outJson.stacks = [];
 
       let model_count = 0;
       for (const stack of json_data.children.stacks) {
@@ -1240,14 +1022,38 @@ function jsonFormatterD3(json_data: any): typeof default_struct {
 
       let id = 1;
       for (const stack of json_data.children.stacks) {
+        const stack_payload = stack.object?.payload;
+        const stack_info: Stack = {
+          name: payloadValue(stack_payload?.stack_name) ?? "",
+          stacked: stack_payload?.stacked?.value === "true",
+          sequential: stack_payload?.sequential?.value === "true",
+          arch: payloadValue(stack_payload?.stack_arch),
+          models: [],
+        };
+        outJson.stacks.push(stack_info);
         for (const model of stack.children.models) {
+          const model_payload = model.object.payload;
+          const details: string[] = [];
+          for (const key of ["channels", "env_vars", "files", "vars", "annotations", "workflow"]) {
+            const children = model.children[key];
+            for (const child of Array.isArray(children) ? children : children ? [children] : []) {
+              if (child.object?.image) {
+                details.push(child.object.image);
+              }
+            }
+          }
           const node_data: Node = {
             id,
-            name: model.object.payload.model_name.value,
+            name: model_payload.model_name.value,
             type: "rect",
+            model: payloadValue(model_payload.model_repo_name),
+            arch: payloadValue(model_payload.model_arch),
+            uid: payloadValue(model_payload.model_uid),
+            external: model_payload.external?.value === "true",
+            details,
           };
           outJson.nodes.push(node_data);
-
+          stack_info.models.push(id);
           for (const channel of model.children.channels) {
             const node_data: Node = {} as Node;
             if (
@@ -1303,6 +1109,7 @@ function jsonFormatterD3(json_data: any): typeof default_struct {
                 source: node_id,
                 target: channel_data.id,
                 type: "link_to_channel",
+                alias: payloadValue(channel.object.payload.channel_alias),
               };
               outJson.links.push(link_data);
             }
@@ -1346,25 +1153,7 @@ function jsonFormatterD3(json_data: any): typeof default_struct {
     outJson = { ...default_struct };
     console.log(error);
   }
-  console.log(JSON.stringify(outJson, null, 2));
   return outJson;
-}
-
-function updateD3InputFile(extPath: string): void {
-  const file = path.join(extPath, "ast_dag", "ast.json");
-  try {
-    const data = fs.readFileSync(file, "utf8");
-    const json_data = JSON.parse(data);
-    const d3Data = jsonFormatterD3(json_data);
-    d3Data.nodes.sort((a, b) => a.id - b.id);
-    writeFileSync(
-      path.join(extPath, "/ast_dag/input.json"),
-      JSON.stringify(d3Data, null, 2),
-      "utf8",
-    );
-  } catch (error) {
-    console.error("Error preparing D3 input file:", error);
-  }
 }
 
 function dockerLoginNeeded(): boolean {
@@ -1384,20 +1173,6 @@ function dockerLoginNeeded(): boolean {
 }
 
 export async function deactivate() {
-  console.log(`[INFO] Extension deactivating, cleaning up port ${port}...`);
-
-  if (httpServerProcess) {
-    console.log(`[INFO] Killing HTTP server process...`);
-    httpServerProcess.kill();
-    httpServerProcess = null;
-  }
-
-  try {
-    await killProcessOnPort(port);
-  } catch (err) {
-    console.log(`[WARN] Could not cleanup port ${port}: ${err}`);
-  }
-
   if (client) {
     try {
       await client.stop();

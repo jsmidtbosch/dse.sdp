@@ -1,490 +1,421 @@
 "use strict";
 
 const model_colors = [
-    "#FF6B6B", "#4ECDC4", "#45B7D1", "#FFA07A", 
-    "#98D8C8", "#F7DC6F", "#BB8FCE", "#85C1E2",
-    "#F8B88B", "#A9DFBF", "#F5B7B1", "#D7BDE2",
-    "#82E0AA", "#F9E79F", "#FADBD8", "#D5F4E6",
-    "#EBDEF0", "#A3E4D7", "#F4ECF7", "#D2EE9F"
+    "#7FC8F8", "#FFB26B", "#8FD694", "#C9A7EB", "#FF8FA3",
+    "#6FD6D0", "#F2D25C", "#A5B4FC", "#F4A6D7", "#B8D96B",
 ];
+const HUB_COLOR = "#FFE3B3";
+const EDGE_COLOR = "#7f96ba";
+const EDGE_ACTIVE_COLOR = "#2f7fd1";
 
-let channel_colors = [
-    "#FFDDC1", "#FFD700", "#FFDAA5", "#FFC3A0",
-    "#FFB6C1", "#C5E1A5", "#B3E5FC", "#D1C4E9",
-    "#F8BBD0", "#F5DEB3", "#F0E68C", "#E0FFFF",
-    "#D3E0EA", "#E6E6FA", "#FAECCC", "#FFFACD",
-];
+const LINK_DISTANCE = 240;
+const PADDING = 50;
+const ISOLATED_GAP = 22;
+const ISOLATED_ROW_GAP = 24;
+const MAX_NAME = 24;
+const MAX_SUB = 40;
 
-let modelColorMap = {};
+let lastGraph = null;
+let hovered = null;
+let pinned = null;
+// Positions survive re-renders, so editing the file or dragging a box does not rearrange the diagram.
+const savedPositions = new Map();
+const vscode = acquireVsCodeApi();
 
-const rect_height = 40;
-const rect_width = 110;
-const horizontal_rect_height = 10;
-const horizontal_rect_width = 400;
-const vertical_rounded_rect_width = 20;
-const vertical_rounded_rect_height = 70;
-const horizontal_rounded_rect_height = 20;
-const horizontal_rounded_rect_width = 110;
-
-function getRandomColor() {
-    const random_color = channel_colors[Math.floor(Math.random() * channel_colors.length)];
-    channel_colors = channel_colors.filter(color => color !== random_color);
-    return random_color;
+function truncate(text, max) {
+    return text.length > max ? text.slice(0, max - 1) + "…" : text;
 }
 
-function assignModelColors(graph) {
-    modelColorMap = {};
-    let colorIndex = 0;
-    graph.nodes.forEach(node => {
-        if (node.type === 'rect') {
-            modelColorMap[node.id] = model_colors[colorIndex % model_colors.length];
-            colorIndex++;
+function describeChannel(info) {
+    return info.aliases.length ? `${info.name} (${info.aliases.join(", ")})` : info.name;
+}
+
+function describeNetwork(network) {
+    return `network ${network.name}${network.mime ? ` — ${network.mime}` : ""}`;
+}
+
+// Models are the nodes. Two models sharing a channel are joined by an edge; a channel shared by
+// three or more models, or used by a single model, becomes a small channel node instead.
+function buildModel(graph) {
+    const byId = new Map(graph.nodes.map(n => [n.id, n]));
+    const stackOf = new Map();
+    (graph.stacks || []).forEach(s => s.models.forEach(id => stackOf.set(id, s)));
+    const links = graph.links.filter(l => byId.has(l.source) && byId.has(l.target));
+    const showStacks = (graph.stacks || []).length > 1;
+
+    const models = graph.nodes.filter(n => n.type === "rect").map((m, i) => {
+        const stack = stackOf.get(m.id);
+        const meta = [showStacks && stack && stack.name && `stack ${stack.name}`, m.uid && `uid ${m.uid}`, m.arch, m.external && "external"]
+            .filter(Boolean)
+            .join(" · ");
+        return {
+            key: `m:${m.name}`,
+            kind: "model",
+            label: m.name,
+            data: m,
+            stack,
+            color: model_colors[i % model_colors.length],
+            channels: [],
+            lines: [
+                { text: truncate(m.name, MAX_NAME), cls: "strong", width: 8.4 },
+                m.model && { text: truncate(m.model, MAX_SUB), cls: "sub", width: 6.6 },
+                meta && { text: truncate(meta, MAX_SUB), cls: "meta", width: 6.2 },
+            ].filter(Boolean),
+        };
+    });
+    const modelById = new Map(models.map(n => [n.data.id, n]));
+    const networks = graph.nodes.filter(n => n.type === "horizontal_rect");
+    const channels = graph.nodes.filter(n => n.type !== "rect" && n.type !== "horizontal_rect");
+
+    const hubs = [];
+    const edges = [];
+    const pairEdges = new Map();
+    channels.forEach(c => {
+        const channelLinks = links.filter(l => l.target === c.id);
+        const members = [...new Set(channelLinks.map(l => modelById.get(l.source)).filter(Boolean))];
+        const info = {
+            name: c.name,
+            aliases: [...new Set(channelLinks.map(l => l.alias).filter(Boolean))],
+            networks: networks.filter(n => n.channel_name === c.name).map(n => ({ name: n.name, mime: n.mime_type })),
+            members,
+        };
+        members.forEach(m => m.channels.push(info));
+
+        if (members.length === 2) {
+            const key = members.map(m => m.key).sort().join("|");
+            let edge = pairEdges.get(key);
+            if (!edge) {
+                edge = { key: `e:${key}`, a: members[0], b: members[1], channels: [], hub: null };
+                pairEdges.set(key, edge);
+                edges.push(edge);
+            }
+            edge.channels.push(info);
+        } else if (members.length > 0) {
+            const hub = {
+                key: `c:${c.name}`,
+                kind: "hub",
+                label: c.name,
+                info,
+                color: HUB_COLOR,
+                lines: [
+                    { text: truncate(c.name, MAX_NAME), cls: "strong", width: 8.4 },
+                    info.aliases.length === 1 && { text: truncate(info.aliases[0], MAX_SUB), cls: "sub", width: 6.6 },
+                ].filter(Boolean),
+            };
+            hubs.push(hub);
+            members.forEach(m => edges.push({ key: `e:${hub.key}|${m.key}`, a: m, b: hub, channels: [info], hub }));
         }
     });
+
+    const nodes = [...models, ...hubs];
+    nodes.forEach(n => {
+        n.degree = edges.filter(e => e.a === n || e.b === n).length;
+        n.w = Math.max(n.kind === "hub" ? 96 : 150, Math.max(...n.lines.map(l => l.text.length * l.width)) + 28);
+        n.h = 14 + 17 * n.lines.length;
+    });
+    return { nodes, edges };
 }
 
-function findSourceModel(nodeId, graph) {
-    const node = graph.nodes.find(n => n.id === nodeId);
-    if (node && node.type === 'rect') {
-        return nodeId;
-    }
-    
-    for (let link of graph.links) {
-        if (link.target.id === nodeId) {
-            const sourceNode = graph.nodes.find(n => n.id === link.source.id);
-            if (sourceNode && sourceNode.type === 'rect') {
-                return link.source.id;
-            }
-            const parentModel = findSourceModel(link.source.id, graph);
-            if (parentModel) return parentModel;
+// Connected nodes are placed by a force layout (kept where they already were), nodes
+// without any connection go in rows below a divider.
+function arrange(nodes, edges) {
+    const connected = nodes.filter(n => n.degree > 0);
+    const isolated = nodes.filter(n => n.degree === 0);
+
+    const fresh = [];
+    connected.forEach((n, i) => {
+        const saved = savedPositions.get(n.key);
+        if (saved) {
+            n.x = saved.x;
+            n.y = saved.y;
+            n.fx = saved.x;
+            n.fy = saved.y;
+        } else {
+            const angle = (i / connected.length) * 2 * Math.PI;
+            n.x = Math.cos(angle) * 220;
+            n.y = Math.sin(angle) * 220;
+            fresh.push(n);
         }
+    });
+    if (fresh.length) {
+        const simulation = d3.forceSimulation(connected)
+            .force("link", d3.forceLink(edges.map(e => ({ source: e.a.key, target: e.b.key }))).id(d => d.key).distance(LINK_DISTANCE).strength(0.7))
+            .force("charge", d3.forceManyBody().strength(-1400))
+            .force("x", d3.forceX(0).strength(0.04))
+            .force("y", d3.forceY(0).strength(0.05))
+            .force("collide", d3.forceCollide(n => Math.max(n.w, n.h) / 2 + 26))
+            .stop();
+        for (let i = 0; i < 400; i++) {
+            simulation.tick();
+        }
+        connected.forEach(n => { n.fx = null; n.fy = null; });
     }
-    return null;
+    connected.forEach(n => savedPositions.set(n.key, { x: n.x, y: n.y }));
+
+    if (!isolated.length) {
+        return null;
+    }
+    const minX = connected.length ? d3.min(connected, n => n.x - n.w / 2) : 0;
+    const maxX = connected.length ? d3.max(connected, n => n.x + n.w / 2) : 0;
+    const rowWidth = Math.max(560, maxX - minX);
+    const centerX = (minX + maxX) / 2;
+    const dividerY = connected.length ? d3.max(connected, n => n.y + n.h / 2) + 70 : 0;
+
+    const rows = [];
+    let row = [];
+    let used = 0;
+    isolated.forEach(n => {
+        if (row.length && used + ISOLATED_GAP + n.w > rowWidth) {
+            rows.push(row);
+            row = [];
+            used = 0;
+        }
+        used += (row.length ? ISOLATED_GAP : 0) + n.w;
+        row.push(n);
+    });
+    rows.push(row);
+    let y = dividerY + 30;
+    rows.forEach(r => {
+        const total = d3.sum(r, n => n.w) + ISOLATED_GAP * (r.length - 1);
+        let x = centerX - total / 2;
+        const rowHeight = d3.max(r, n => n.h);
+        r.forEach(n => {
+            n.x = x + n.w / 2;
+            n.y = y + rowHeight / 2;
+            x += n.w + ISOLATED_GAP;
+        });
+        y += rowHeight + ISOLATED_ROW_GAP;
+    });
+    return { y: dividerY, minX: centerX - rowWidth / 2, maxX: centerX + rowWidth / 2, count: isolated.length };
 }
 
-function getNodeBounds(node) {
-    let width = 0, height = 0;
-    if (node.type === 'rect') {
-        width = rect_width;
-        height = rect_height;
-    } else if (node.type === 'horizontal_rect') {
-        width = horizontal_rect_width;
-        height = horizontal_rect_height;
-    } else if (node.type === 'vertical_rounded_rect') {
-        width = vertical_rounded_rect_width;
-        height = vertical_rounded_rect_height;
-    } else if (node.type === 'horizontal_rounded_rect') {
-        width = horizontal_rounded_rect_width;
-        height = horizontal_rounded_rect_height;
+// Where a line from the node's centre towards `toward` leaves the node's box.
+function boxEdge(n, toward) {
+    const dx = toward.x - n.x;
+    const dy = toward.y - n.y;
+    if (!dx && !dy) {
+        return { x: n.x, y: n.y };
     }
-    
-    return {
-        x: node.x - width / 2,
-        y: node.y - height / 2,
-        x2: node.x + width / 2,
-        y2: node.y + height / 2,
-        width: width,
-        height: height
+    const s = Math.min(dx ? n.w / 2 / Math.abs(dx) : Infinity, dy ? n.h / 2 / Math.abs(dy) : Infinity);
+    return { x: n.x + dx * s, y: n.y + dy * s };
+}
+
+function edgeGeometry(e) {
+    const a = boxEdge(e.a, e.b);
+    const b = boxEdge(e.b, e.a);
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const bow = Math.min(22, length * 0.08);
+    const cx = (a.x + b.x) / 2 - (dy / length) * bow;
+    const cy = (a.y + b.y) / 2 + (dx / length) * bow;
+    return { d: `M${a.x},${a.y} Q${cx},${cy} ${b.x},${b.y}`, labelX: (a.x + 2 * cx + b.x) / 4, labelY: (a.y + 2 * cy + b.y) / 4 };
+}
+
+function edgeLabel(e) {
+    return e.channels.length === 1 ? truncate(e.channels[0].name, MAX_NAME) : `${e.channels.length} channels`;
+}
+
+function showDetails(focus) {
+    const box = document.getElementById("details");
+    box.replaceChildren();
+    const add = (cls, text) => {
+        const div = document.createElement("div");
+        div.className = cls;
+        div.textContent = text;
+        box.appendChild(div);
     };
-}
-
-function truncateText(text, type, graph, id) {
-    const maxTextLength = 13;
-    if (text.length > maxTextLength) {
-        text = text.slice(0, maxTextLength) + '...';
+    if (!focus) {
+        add("hint", "Hover or click a model, channel or connection to see what it is connected to. Drag a box to move it.");
+        return;
     }
-
-    if (type === 'rect') {
-        return text;
-    } else if (type === 'vertical_rounded_rect' || type === 'horizontal_rounded_rect') {
-        return `[ ${text} ]`;
-    } else if (type === 'horizontal_rect') {
-        let parent = "";
-        for (let link of graph.links) {
-            if (id === link.target.id) {
-                parent = link.source.name;
-            }
+    const memberNames = info => info.members.map(m => m.label).join(", ");
+    if (focus.type === "edge") {
+        add("title", `${focus.item.a.label} ↔ ${focus.item.b.label}`);
+        focus.item.channels.forEach(info => {
+            add("row", `channel ${describeChannel(info)}`);
+            info.networks.forEach(n => add("row", `  ${describeNetwork(n)}`));
+        });
+    } else if (focus.item.kind === "hub") {
+        add("title", `channel ${describeChannel(focus.item.info)}`);
+        add("row", `models: ${memberNames(focus.item.info)}`);
+        focus.item.info.networks.forEach(n => add("row", describeNetwork(n)));
+    } else {
+        const m = focus.item;
+        add("title", m.label);
+        add("row", [m.data.model && `model ${m.data.model}`, m.data.uid && `uid ${m.data.uid}`, m.data.arch, m.data.external && "external"].filter(Boolean).join(" · "));
+        if (!m.channels.length) {
+            add("row", "no channels");
         }
-        return `${text} [ ${parent} ]`;
+        m.channels.forEach(info => {
+            const others = info.members.filter(o => o !== m).map(o => o.label);
+            add("row", `channel ${describeChannel(info)} ↔ ${others.length ? others.join(", ") : "(no other model)"}`);
+            info.networks.forEach(n => add("row", `  ${describeNetwork(n)}`));
+        });
     }
-    return text;
 }
 
 function plotTree(graph) {
-    assignModelColors(graph);
-    
-    const svg = d3.select('svg')
-        .attr('width', window.innerWidth)
-        .attr('height', window.innerHeight);
+    const { nodes, edges } = buildModel(graph);
+    const svg = d3.select("svg");
+    svg.selectAll("*").remove();
+    if (!nodes.length) {
+        showDetails(null);
+        return;
+    }
+    const divider = arrange(nodes, edges);
 
-    svg.append('defs').append('marker')
-        .attr('id', 'arrow')
-        .attr('viewBox', '0 -5 10 10')
-        .attr('refX', 8)
-        .attr('refY', 0)
-        .attr('markerWidth', 5)
-        .attr('markerHeight', 3)
-        .attr('orient', 'auto')
-        .append('path')
-        .attr('d', 'M0,-5L10,0L0,5')
-        .attr('fill', '#000000')
-        .style('z-index', 9999);
+    const minX = d3.min([...nodes.map(n => n.x - n.w / 2), divider ? divider.minX : Infinity]) - PADDING;
+    const maxX = d3.max([...nodes.map(n => n.x + n.w / 2), divider ? divider.maxX : -Infinity]) + PADDING;
+    const minY = d3.min(nodes, n => n.y - n.h / 2) - PADDING;
+    const maxY = d3.max(nodes, n => n.y + n.h / 2) + PADDING;
+    svg.attr("viewBox", `${minX} ${minY} ${maxX - minX} ${maxY - minY}`)
+        .attr("width", maxX - minX)
+        .attr("height", maxY - minY)
+        .style("max-width", "100%")
+        .style("height", "auto");
 
-    const gridSpacing = 200;
-    const simulation = d3.forceSimulation(graph.nodes)
-        .force("link", d3.forceLink(graph.links).id(d => d.id).distance(gridSpacing))
-        .force("charge", d3.forceManyBody().strength(-(gridSpacing * 2)))
-        .force("x", d3.forceX(d => Math.round(d.x / gridSpacing) * gridSpacing).strength(1))
-        .force("y", d3.forceY(d => Math.round(d.y / gridSpacing) * gridSpacing).strength(1))
-        .force("collide", d3.forceCollide(gridSpacing * 0.8)) // Reduce overlap risk
-        .alphaDecay(0.08);
+    if (divider) {
+        svg.append("line")
+            .attr("x1", divider.minX).attr("x2", divider.maxX)
+            .attr("y1", divider.y).attr("y2", divider.y)
+            .attr("stroke", "#c5cdd8").attr("stroke-dasharray", "6 6");
+        svg.append("text")
+            .attr("class", "divider-label")
+            .attr("x", divider.minX).attr("y", divider.y + 18)
+            .text(`${divider.count} model${divider.count === 1 ? "" : "s"} without channels`);
+    }
 
-    const node = svg.selectAll('.node')
-        .data(graph.nodes)
-        .enter().append('g')
-        .attr('class', 'node')
-        .attr('transform', d => `translate(${d.x || 0}, ${d.y || 0})`);
+    const edgeSel = svg.append("g").selectAll("g")
+        .data(edges)
+        .enter().append("g");
+    edgeSel.append("path").attr("class", "line").attr("fill", "none").attr("stroke-linecap", "round");
+    edgeSel.append("path").attr("class", "hit").attr("fill", "none").attr("stroke", "transparent").attr("stroke-width", 14).style("cursor", "pointer");
+    edgeSel.filter(e => !e.hub).append("text").attr("class", "edge-label").attr("text-anchor", "middle").text(edgeLabel);
 
-    node.each(function (d) {
-        if (d.type === 'rect') {
-            const nodeSelection = d3.select(this).append('rect')
-                .attr("y", 0)
-                .attr("width", rect_width)
-                .attr("height", rect_height)
-                .attr("fill", "#55caec");
+    const updateEdges = () => {
+        edgeSel.each(function (e) {
+            const geometry = edgeGeometry(e);
+            const g = d3.select(this);
+            g.selectAll("path").attr("d", geometry.d);
+            g.select("text").attr("x", geometry.labelX).attr("y", geometry.labelY - 5);
+        });
+    };
 
-        } else if (d.type === 'vertical_rounded_rect') {
-            d3.select(this).append('rect')
-                .attr("width", vertical_rounded_rect_width)
-                .attr("height", vertical_rounded_rect_height)
-                .attr("rx", 10) // Rounded corners for vertical_rounded_rect
-                .attr("ry", 10)
-                .attr("fill", getRandomColor());
+    const nodeSel = svg.append("g").selectAll("g")
+        .data(nodes)
+        .enter().append("g")
+        .attr("class", "node");
+    const place = () => nodeSel.attr("transform", n => `translate(${n.x - n.w / 2}, ${n.y - n.h / 2})`);
 
-        } else if (d.type === 'horizontal_rounded_rect') {
-            d3.select(this).append('rect')
-                .attr("width", horizontal_rounded_rect_width)
-                .attr("height", horizontal_rounded_rect_height)
-                .attr("rx", 10) // Rounded corners for horizontal_rounded_rect
-                .attr("ry", 10)
-                .attr("fill", getRandomColor());
-
-        } else if (d.type === 'horizontal_rect') {
-            d3.select(this).append('rect')
-                .attr("width", horizontal_rect_width)
-                .attr("height", horizontal_rect_height)
-                .attr("fill", getRandomColor());
-        }
+    nodeSel.append("rect")
+        .attr("width", n => n.w)
+        .attr("height", n => n.h)
+        .attr("rx", n => (n.kind === "hub" ? n.h / 2 : 9))
+        .attr("fill", n => n.color)
+        .attr("fill-opacity", n => (n.data && n.data.external ? 0.55 : 1))
+        .attr("stroke", n => d3.color(n.color).darker(0.7))
+        .attr("stroke-width", 1.3)
+        .attr("stroke-dasharray", n => (n.data && n.data.external ? "5 3" : null));
+    nodeSel.each(function (n) {
+        const text = d3.select(this).append("text").attr("text-anchor", "middle");
+        n.lines.forEach((line, i) => {
+            text.append("tspan").attr("class", line.cls).attr("x", n.w / 2).attr("y", 22 + 16 * i).text(line.text);
+        });
     });
 
-    node.append('text')
-        .attr('dx', function (d) {
-            if (d.type === 'rect') {
-                return 55;
-            } else if (d.type === 'vertical_rounded_rect') {
-                return 10;
-            }
-            else if (d.type === 'horizontal_rounded_rect') {
-                return 55;
-            }
-            else if (d.type === 'horizontal_rect') {
-                return 200;
-            }
-        })
-        .attr('dy', function (d) {
-            if (d.type === 'rect') {
-                return 25;
-            } else if (d.type === 'vertical_rounded_rect') {
-                return -10;
-            } else if (d.type === 'horizontal_rounded_rect') {
-                return -12;
-            } else if (d.type === 'horizontal_rect') {
-                return -15;
-            }
-        })
-        .attr('text-anchor', 'middle')
-        .text(function (d) {
-            return truncateText(d.name, d.type, graph, d.id);
-        });
+    place();
+    updateEdges();
 
-
-    const link = svg.selectAll('.link')
-        .data(graph.links)
-        .enter().append('path')
-        .attr('class', 'link')
-        .attr('fill', 'none')
-        .attr('stroke', function(d) {
-            const sourceModel = findSourceModel(d.source.id, graph);
-            return sourceModel && modelColorMap[sourceModel] ? modelColorMap[sourceModel] : '#999';
-        })
-        .attr('stroke-width', 2.5)
-        .attr('stroke-opacity', 0.7)
-        .attr('marker-end', 'url(#arrow)');
-
-    function closestPoint(source, target) {
-        let closest = { x: source.x, y: source.y };
-
-        let width = 0;
-        let height = 0;
-        if (source.type === 'rect') {
-            width = rect_width;
-            height = rect_height;
-        } else if (source.type === 'horizontal_rect') {
-            width = horizontal_rect_width;
-            height = horizontal_rect_height;
-        } else if (source.type === 'vertical_rounded_rect') {
-            width = vertical_rounded_rect_width;
-            height = vertical_rounded_rect_height;
-        } else if (source.type === 'horizontal_rounded_rect') {
-            width = horizontal_rounded_rect_width;
-            height = horizontal_rounded_rect_height;
+    const resolve = focus => {
+        if (!focus) {
+            return null;
         }
+        const item = focus.type === "edge" ? edges.find(e => e.key === focus.key) : nodes.find(n => n.key === focus.key);
+        return item ? { type: focus.type === "edge" && item.hub ? "node" : focus.type, item: focus.type === "edge" && item.hub ? item.hub : item } : null;
+    };
 
-        let borderPoints = [];
-        if (source.type === 'vertical_rounded_rect') {
-            borderPoints = [];
-            borderPoints.push({ x: source.x + (width / 2), y: source.y }); // top border center
-            borderPoints.push({ x: source.x + (width / 2), y: source.y + height }); // bottom border center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) }); // left border center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) }); // right border center
-        } else if (source.type === 'horizontal_rounded_rect') {
-            borderPoints = [];
-            borderPoints.push({ x: source.x + (width / 2), y: source.y }); // top border center
-            borderPoints.push({ x: source.x + (width / 2), y: source.y + height }); // bottom border center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) }); // left border center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) - 5 }); // left border below center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) + 5 }); // left border above center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) }); // right border center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) + 5 }); // right border above center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) - 5 }); // right border elow center
-        } else if (source.type === 'rect') {
-            borderPoints = [];
-            borderPoints.push({ x: source.x + (width / 2), y: source.y }); // top border center
-            borderPoints.push({ x: source.x + (width / 2), y: source.y + height }); // bottom border center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) }); // left border center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) }); // right border center
-        } else if (source.type === 'horizontal_rect') {
-            borderPoints = [];
-            borderPoints.push({ x: source.x + (width / 2), y: source.y }); // top border center
-            borderPoints.push({ x: source.x + (width / 2), y: source.y + height }); // bottom border center
-            borderPoints.push({ x: source.x, y: source.y + (height / 2) }); // left border center
-            borderPoints.push({ x: source.x + width, y: source.y + (height / 2) }); // right border center
-        }
-
-        closest = borderPoints.reduce((prev, curr) =>
-            Math.hypot(curr.x - target.x, curr.y - target.y) <
-                Math.hypot(prev.x - target.x, prev.y - target.y)
-                ? curr : prev
-        );
-        return closest;
-    }
-
-
-    const linkOffsets = new Map();
-    
-    function getRoutingOffset(sourceId, targetId) {
-        const key = `${sourceId}-${targetId}`;
-        let offset = linkOffsets.get(key);
-        if (offset === undefined) {
-            offset = (linkOffsets.size % 5) - 2;  // Range: -2, -1, 0, 1, 2
-            linkOffsets.set(key, offset);
-        }
-        return offset * 25;  // Spread lines by 25px each
-    }
-    
-    function lineSegmentIntersectsBox(p1, p2, bounds, padding) {
-        const x1 = bounds.x - padding;
-        const y1 = bounds.y - padding;
-        const x2 = bounds.x2 + padding;
-        const y2 = bounds.y2 + padding;
-        
-        if ((p1.x >= x1 && p1.x <= x2 && p1.y >= y1 && p1.y <= y2) ||
-            (p2.x >= x1 && p2.x <= x2 && p2.y >= y1 && p2.y <= y2)) {
-            return true;
-        }
-        
-        const dx = p2.x - p1.x;
-        const dy = p2.y - p1.y;
-        
-        if (Math.abs(dx) > 0.1) {
-            for (let t of [(x1 - p1.x) / dx, (x2 - p1.x) / dx]) {
-                if (t >= 0 && t <= 1) {
-                    const y = p1.y + t * dy;
-                    if (y >= y1 && y <= y2) return true;
+    // Everything connected to the focused model, channel hub or connection stays visible.
+    const apply = () => {
+        const focus = resolve(hovered) || resolve(pinned);
+        const onNodes = new Set();
+        const onEdges = new Set();
+        if (focus && focus.type === "edge") {
+            onEdges.add(focus.item);
+            onNodes.add(focus.item.a);
+            onNodes.add(focus.item.b);
+        } else if (focus) {
+            const hubs = new Set(focus.item.kind === "hub" ? [focus.item] : []);
+            onNodes.add(focus.item);
+            edges.filter(e => e.a === focus.item || e.b === focus.item).forEach(e => {
+                onEdges.add(e);
+                onNodes.add(e.a);
+                onNodes.add(e.b);
+                if (e.hub) {
+                    hubs.add(e.hub);
                 }
-            }
-        }
-        
-        if (Math.abs(dy) > 0.1) {
-            for (let t of [(y1 - p1.y) / dy, (y2 - p1.y) / dy]) {
-                if (t >= 0 && t <= 1) {
-                    const x = p1.x + t * dx;
-                    if (x >= x1 && x <= x2) return true;
-                }
-            }
-        }
-        
-        return false;
-    }
-    
-    function checkPathCollisions(pathSegments, sourceModel, targetId, allNodes) {
-        // Check if path collides with any nodes
-        let collisionCount = 0;
-        
-        for (let i = 0; i < pathSegments.length - 1; i++) {
-            const p1 = pathSegments[i];
-            const p2 = pathSegments[i + 1];
-            
-            for (let node of allNodes) {
-                const nodeModel = findSourceModel(node.id, graph);
-                // Skip source model and target node
-                if (nodeModel === sourceModel || node.id === targetId) continue;
-                
-                const bounds = getNodeBounds(node);
-                if (lineSegmentIntersectsBox(p1, p2, bounds, 40)) {
-                    collisionCount++;
-                }
-            }
-        }
-        
-        return collisionCount;
-    }
-    
-    function generateSmartPath(source, target, sourceModel, allNodes) {
-        const start = closestPoint(source, target);
-        const end = closestPoint(target, source);
-
-        if (!start || !end) return "";
-
-        const candidates = [];
-
-        // Helper to create and evaluate an orthogonal path
-        function addCandidate(points) {
-            const path = points
-                .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`)
-                .join(" ");
-
-            const collisions = checkPathCollisions(
-                points,
-                sourceModel,
-                target.id,
-                allNodes
-            );
-
-            candidates.push({
-                path,
-                collisions
+            });
+            // A model also sees who else is on the channels it shares through a hub.
+            edges.filter(e => e.hub && hubs.has(e.hub)).forEach(e => {
+                onEdges.add(e);
+                onNodes.add(e.a);
+                onNodes.add(e.b);
             });
         }
+        const dim = (set, item) => !focus || set.has(item);
+        edgeSel.select("path.line")
+            .attr("stroke", e => (focus && onEdges.has(e) ? EDGE_ACTIVE_COLOR : EDGE_COLOR))
+            .attr("stroke-width", e => (1.8 + Math.min(3, (e.channels.length - 1) * 1.2)) * (focus && onEdges.has(e) ? 1.4 : 1))
+            .attr("stroke-opacity", e => (dim(onEdges, e) ? 0.9 : 0.1));
+        edgeSel.select("text").style("opacity", e => (dim(onEdges, e) ? 1 : 0.1));
+        nodeSel.style("opacity", n => (dim(onNodes, n) ? 1 : 0.25));
+        showDetails(focus);
+    };
 
-        // Direct horizontal/vertical path
-        if (start.x === end.x || start.y === end.y) {
-            addCandidate([start, end]);
-        }
-
-        // Strategy 1: Horizontal -> Vertical
-        addCandidate([
-            start,
-            { x: end.x, y: start.y },
-            end
-        ]);
-
-        // Strategy 2: Vertical -> Horizontal
-        addCandidate([
-            start,
-            { x: start.x, y: end.y },
-            end
-        ]);
-
-        // Add offset routing to avoid nodes while keeping all segments 90°
-        const offset = getRoutingOffset(source.id, target.id);
-
-        // Strategy 3: Horizontal -> Vertical -> Horizontal
-        const midX = (start.x + end.x) / 2 + offset;
-
-        addCandidate([
-            start,
-            { x: midX, y: start.y },
-            { x: midX, y: end.y },
-            end
-        ]);
-
-        // Strategy 4: Vertical -> Horizontal -> Vertical
-        const midY = (start.y + end.y) / 2 + offset;
-
-        addCandidate([
-            start,
-            { x: start.x, y: midY },
-            { x: end.x, y: midY },
-            end
-        ]);
-
-        // Prefer paths with fewer collisions
-        candidates.sort((a, b) => a.collisions - b.collisions);
-
-        return candidates[0].path;
-    }
-
-    simulation.on('tick', () => {
-        adjustSVGSize(svg, graph);
-
-        link.attr('d', function (d) {
-            const sourceModel = findSourceModel(d.source.id, graph);
-            return generateSmartPath(d.source, d.target, sourceModel, graph.nodes);
-        });
-
-        node.attr('transform', d => `translate(${d.x}, ${d.y})`);
-    });
-
-}
-
-function updateSVGSize() {
-    (async () => {
-        const data = await loadLocalJSONFile();
-        plotTree(data)
-    })();
-}
-window.addEventListener('resize', updateSVGSize);
-updateSVGSize();
-
-async function loadLocalJSONFile() {
-    try {
-        const url = document.currentScript?.hasAttribute("codespace_url") ? `${document.currentScript.getAttribute("codespace_url")}?t=${new Date().getTime()}` : `http://127.0.0.1:3001/input.json?t=${new Date().getTime()}`;
-        const response = await fetch(url, {
-            method: 'GET',
-            cache: "no-store",
-            priority: "high",
-            headers: {
-                'Content-Type': 'application/json',
+    const setHover = focus => { hovered = focus; apply(); };
+    const togglePin = focus => {
+        pinned = pinned && pinned.key === focus.key ? null : focus;
+        apply();
+    };
+    edgeSel
+        .on("mouseenter", (_event, e) => setHover({ type: "edge", key: e.key }))
+        .on("mouseleave", () => setHover(null))
+        .on("click", (event, e) => { event.stopPropagation(); togglePin({ type: "edge", key: e.key }); });
+    nodeSel
+        .on("mouseenter", (_event, n) => setHover({ type: "node", key: n.key }))
+        .on("mouseleave", () => setHover(null))
+        .on("click", (event, n) => { event.stopPropagation(); togglePin({ type: "node", key: n.key }); })
+        .call(d3.drag().on("drag", (event, n) => {
+            n.x = event.x;
+            n.y = event.y;
+            if (n.degree > 0) {
+                savedPositions.set(n.key, { x: n.x, y: n.y });
             }
-        });
+            place();
+            updateEdges();
+        }));
+    svg.on("click", () => { pinned = null; apply(); });
 
-        if (!response.ok) {
-            throw new Error('Network response was not ok');
-        }
+    apply();
+}
 
-        const jsonData = await response.json();
-        plotTree(jsonData);
-        return jsonData;
-    } catch (error) {
-        console.error('Error loading the JSON:', error);
+function renderGraph() {
+    if (lastGraph) {
+        plotTree(structuredClone(lastGraph));
     }
 }
 
-function adjustSVGSize(svg, graph) {
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-
-    graph.nodes.forEach(node => {
-        minX = Math.min(minX, node.x);
-        minY = Math.min(minY, node.y);
-        maxX = Math.max(maxX, node.x);
-        maxY = Math.max(maxY, node.y);
-    });
-
-    const padding = 100; // Space around the graph
-    const width = maxX - minX + 10 * padding;
-    const height = maxY - minY + 2 * padding;
-
-    svg.attr('width', width).attr('height', height)
-        .attr('viewBox', `${minX - padding} ${minY - padding} ${width} ${height}`);
-}
+window.addEventListener("message", ({ data }) => {
+    const banner = document.getElementById("error");
+    if (data.type === "graph") {
+        banner.style.display = "none";
+        lastGraph = data.graph;
+        renderGraph();
+    } else if (data.type === "error") {
+        // Keep the last good graph visible while the file has a syntax error.
+        banner.textContent = data.message;
+        banner.style.display = "block";
+    }
+});
+showDetails(null);
+vscode.postMessage({ type: "ready" });
