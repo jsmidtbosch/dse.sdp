@@ -45,8 +45,7 @@
         "PATH": "/home/vscode/.local/bin:${containerEnv:PATH}"
     },
     "onCreateCommand": [],
-    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
-    "forwardPorts": [3001],
+    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
     "portsAttributes": {
         "2159": {
             "label": "gdb"
