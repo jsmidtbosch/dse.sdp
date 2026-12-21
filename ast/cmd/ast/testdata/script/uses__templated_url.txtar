@@ -1,0 +1,67 @@
+cd project/simulation
+
+env DPB_SOFTECU_SRC=https://example.invalid/path
+env DPB_SOFTECU_ZIP=artifact.zip
+env AR_USER=synthetic-user
+env AR_TOKEN=synthetic-token
+
+exec ast resolve -input model.yaml
+exec mkdir -p out/remote
+exec ast generate -taskfile -input model.yaml -output remote
+yamlcontains out/remote/Taskfile.yml $.tasks.model-input.deps[0].task download-file
+yamlcontains out/remote/Taskfile.yml $.tasks.model-input.deps[0].vars.URL '{{.DPB_SOFTECU_SRC}}/{{.DPB_SOFTECU_ZIP}}'
+yamlcontains out/remote/Taskfile.yml $.tasks.model-input.deps[0].vars.TOKEN '{{.AR_TOKEN}}'
+! filecontains out/remote/Taskfile.yml synthetic-token
+yamlcontains out/remote/Taskfile.yml $.tasks.model-input.deps[0].vars.FILE downloads/models/{{.MODEL}}/artifact.zip
+
+env DPB_SOFTECU_SRC=../projects/local_softecu_source
+exec ast resolve -input model.yaml
+exec mkdir -p out/local
+exec ast generate -taskfile -input model.yaml -output local
+! yamlcontains out/local/Taskfile.yml $.tasks.model-input.deps[0]
+yamlcontains out/local/Taskfile.yml $.tasks.model-input.cmds[3] 'cp {{.PROJDIR}}/{{.DPB_SOFTECU_SRC}}/{{.DPB_SOFTECU_ZIP}} downloads/models/{{.MODEL}}/artifact.zip'
+! filecontains out/local/Taskfile.yml ../projects/local_softecu_source
+[exec:task] exec task --taskfile out/local/Taskfile.yml model-input
+[exec:task] cmp out/sim/model/input/data/package.zip ../projects/local_softecu_source/artifact.zip
+
+env DPB_SOFTECU_SRC=https://synthetic-token@github.boschdevcloud.com/owner/repo/releases/download/v1
+exec mkdir -p out/github
+exec ast generate -taskfile -input model.yaml -output github
+! filecontains out/github/Taskfile.yml synthetic-token
+
+env DPB_SOFTECU_SRC=https://bad%host/path
+! exec ast resolve -input model.yaml
+stderr 'uses "input": invalid URL'
+! exec ast generate -taskfile -input model.yaml -output invalid
+stderr 'uses "input": invalid URL'
+! exists out/invalid/Taskfile.yml
+
+env DPB_SOFTECU_SRC='{{.MISSING}}'
+! exec ast resolve -input model.yaml
+stderr 'uses "input": unresolved URL template'
+! exec ast generate -taskfile -input model.yaml -output unresolved
+stderr 'uses "input": unresolved URL template'
+! exists out/unresolved/Taskfile.yml
+
+-- project/simulation/out/model.yaml --
+kind: Simulation
+spec:
+  arch: linux-amd64
+  channels: []
+  stacks:
+    - name: default
+      models:
+        - name: input
+          model: input
+          channels: []
+          files:
+            - name: package.zip
+              reference: uses
+              value: input
+  uses:
+    - name: input
+      url: '{{.DPB_SOFTECU_SRC}}/{{.DPB_SOFTECU_ZIP}}'
+      user: '{{.AR_USER}}'
+      token: '{{.AR_TOKEN}}'
+-- project/projects/local_softecu_source/artifact.zip --
+local artifact

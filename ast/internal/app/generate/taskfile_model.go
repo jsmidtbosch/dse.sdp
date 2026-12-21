@@ -53,6 +53,30 @@ func expandEnvVars(s string) string {
 	return s
 }
 
+func parseUsesURL(name, source string) (*url.URL, error) {
+	u := expandEnvVars(source)
+	if strings.TrimSpace(u) == "" {
+		return nil, fmt.Errorf("uses %q: missing URL", name)
+	}
+	if envVarRegex.MatchString(u) {
+		return nil, fmt.Errorf("uses %q: unresolved environment variable in URL", name)
+	}
+	parsed, err := urlEscapedParse(u)
+	if err != nil {
+		return nil, fmt.Errorf("uses %q: invalid URL: %w", name, err)
+	}
+	for _, match := range templateVarRegex.FindAllStringSubmatch(parsed.Path, -1) {
+		if match[1] != "PWD" {
+			return nil, fmt.Errorf("uses %q: unresolved URL template %s", name, match[0])
+		}
+	}
+	if (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() == "" {
+		return nil, fmt.Errorf("uses %q: URL is missing a hostname", name)
+	}
+	parsed.User = nil
+	return parsed, nil
+}
+
 func urlEscapedParse(u string) (*url.URL, error) {
 	u = strings.ReplaceAll(u, `{`, `%7B`)
 	u = strings.ReplaceAll(u, `}`, `%7D`)
@@ -446,7 +470,7 @@ func genericModelTask(model ast.Model, modelUses ast.Uses) Task {
 }
 
 func parseUrl(task *Task, uses *ast.Uses, modelName string) string {
-	u, _ := url.Parse(uses.Url)
+	u, _ := parseUsesURL(uses.Name, uses.Url)
 	downloadFile := fmt.Sprintf("downloads/models/{{.MODEL}}/%s", filepath.Base(u.Path))
 
 	if u.IsAbs() == true {
@@ -499,7 +523,7 @@ func parseUrl(task *Task, uses *ast.Uses, modelName string) string {
 			})
 		}
 	} else {
-		if filepath.IsAbs(uses.Url) {
+		if filepath.IsAbs(u.Path) {
 			*task.Cmds = append(*task.Cmds,
 				Cmd{Cmd: fmt.Sprintf("mkdir -p $(dirname %s)", downloadFile)},
 				Cmd{Cmd: fmt.Sprintf("cp %s %s", uses.Url, downloadFile)},
@@ -818,7 +842,7 @@ func buildModel(model ast.Model, simSpec ast.SimulationSpec) (Task, error) {
 }
 
 func globalWorkflowParseUrl(global_wf_cmds *[]Cmd, uses *ast.Uses) string {
-	u, _ := url.Parse(uses.Url)
+	u, _ := parseUsesURL(uses.Name, uses.Url)
 	downloadFile := fmt.Sprintf("downloads/%s", filepath.Base(u.Path))
 	if u.IsAbs() {
 		if strings.HasPrefix(u.Host, "github.boschdevcloud.") {
@@ -872,7 +896,15 @@ func globalWorkflowParseUrl(global_wf_cmds *[]Cmd, uses *ast.Uses) string {
 				Vars: &vars,
 			})
 		}
-
+	} else {
+		source := uses.Url
+		if !filepath.IsAbs(u.Path) {
+			source = "{{.PROJDIR}}/" + source
+		}
+		*global_wf_cmds = append(*global_wf_cmds,
+			Cmd{Cmd: fmt.Sprintf("mkdir -p $(dirname %s)", downloadFile)},
+			Cmd{Cmd: fmt.Sprintf("cp %s %s", source, downloadFile)},
+		)
 	}
 	return downloadFile
 }

@@ -209,6 +209,8 @@ workflow =
 
 * <code><var>USES_NAME</var></code>: the name of the _uses_ item.
 * <code><var>URI</var></code>: a URI for the _uses_ item. May be a URL or file.
+  URI variables are expanded by `resolve` and `generate`; the generated
+  Taskfile retains the original URI.
 * <code><var>VERSION</var></code>: the version of the _uses_ item.
 * <code><var>PATH</var></code>: a sub-path of the _uses_ item (incase the item should be extracted from a ZIP archive).
 * <code><var>USER</var></code>: authentication user needed for retrieving the _uses_item.

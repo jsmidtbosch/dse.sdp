@@ -98,6 +98,13 @@ func cleanTag(tag string) string {
 }
 
 func (c GenerateCommand) GenerateTaskfile() error {
+	if c.simulationAst.Uses != nil {
+		for _, uses := range *c.simulationAst.Uses {
+			if _, err := parseUsesURL(uses.Name, uses.Url); err != nil {
+				return err
+			}
+		}
+	}
 	var taskfilePath = filepath.Join(c.outputPath, "Taskfile.yml")
 
 	fmt.Fprintf(flag.CommandLine.Output(), "Writing taskfile: %s\n", taskfilePath)

@@ -70,6 +70,31 @@ func expandFilePathVars(s string) string {
 	return s
 }
 
+func parseUsesURL(name, source string) (*url.URL, error) {
+	expanded := expandFilePathVars(source)
+	if strings.TrimSpace(expanded) == "" {
+		return nil, fmt.Errorf("uses %q: missing URL", name)
+	}
+	if resolveEnvVarRegex.MatchString(expanded) {
+		return nil, fmt.Errorf("uses %q: unresolved environment variable in URL", name)
+	}
+	expanded = strings.ReplaceAll(expanded, `{`, `%7B`)
+	expanded = strings.ReplaceAll(expanded, `}`, `%7D`)
+	u, err := url.Parse(expanded)
+	if err != nil {
+		return nil, fmt.Errorf("uses %q: invalid URL: %w", name, err)
+	}
+	for _, match := range resolveTemplateVarRegex.FindAllStringSubmatch(u.Path, -1) {
+		if match[1] != "PWD" {
+			return nil, fmt.Errorf("uses %q: unresolved URL template %s", name, match[0])
+		}
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "" {
+		return nil, fmt.Errorf("uses %q: URL is missing a hostname", name)
+	}
+	return u, nil
+}
+
 func NewResolveCommand(name string) *ResolveCommand {
 	c := &ResolveCommand{
 		Command: command.Command{
@@ -107,6 +132,15 @@ func (c *ResolveCommand) Run() error {
 	slog.Info("Reading AST file", "file", c.inputFile)
 	if err := c.loadYamlAST(); err != nil {
 		return err
+	}
+	if uses := getYamlPath(c.yamlAst, "spec", "uses"); uses != nil {
+		for _, item := range uses.([]interface{}) {
+			use := item.(map[string]interface{})
+			source, _ := use["url"].(string)
+			if _, err := parseUsesURL(fmt.Sprint(use["name"]), source); err != nil {
+				return err
+			}
+		}
 	}
 	slog.Info("Load metadata files")
 	if err := c.loadMetadata(); err != nil {
@@ -341,13 +375,14 @@ func (c *ResolveCommand) loadMetadata() error {
 			slog.Error("Invalid or missing URL in uses map")
 			return nil
 		}
-		ok_fileRef, path := parseFilePath(useUrl, use)
-		isLua := isLuaReference(useUrl, use)
+		expandedURL := expandFilePathVars(useUrl)
+		ok_fileRef, path := parseFilePath(expandedURL, use)
+		isLua := isLuaReference(expandedURL, use)
 		if ok_fileRef && !isLua {
 			// file urls can be either pointing to local repo folder having taskfile.yaml or another static file in repo
 			// eg uses block, dse.sdp file:///mnt/c/Users/NUZ2KOR/Desktop/dse.sdp/
 			//				  input file:///mnt/c/Users/files.zip path=data/filename.txt
-			if isStaticFileReference(useUrl, use) {
+			if isStaticFileReference(expandedURL, use) {
 				continue
 			}
 			abs, isDir, err := resolvePath(path)
@@ -436,13 +471,13 @@ func genGitRawURL(useMap map[string]interface{}) []string {
 	version, _ := useMap["version"].(string)
 
 	// Encode the URL, especially for https://{{.GHE_TOKEN}}@github ....
-	u, _ := func() (*url.URL, error) {
+	u, err := func() (*url.URL, error) {
 		_u := useUrl
 		_u = strings.ReplaceAll(_u, `{`, `%7B`)
 		_u = strings.ReplaceAll(_u, `}`, `%7D`)
 		return url.Parse(_u)
 	}()
-	if strings.HasPrefix(u.Host, "github.") == false {
+	if err != nil || strings.HasPrefix(u.Host, "github.") == false {
 		slog.Debug("Unsupported metadata url", "url", useUrl)
 		return nil
 	}
@@ -542,10 +577,8 @@ func (c *ResolveCommand) updateAstUsesMetadata() {
 	for _, _use := range uses.([]interface{}) {
 		use := _use.(map[string]interface{})
 		urlStr, urlOk := use["url"].(string)
-		// Locate the metadata.
-		re := regexp.MustCompile(`\{\{.*?\}\}@`) // for resolving Parse issue with urls like https://{{.GHE_TOKEN}}@github...
-		parsedUrl, err := url.Parse(re.ReplaceAllString(urlStr, ""))
-		if isLuaReference(urlStr, use) {
+		parsedUrl, _ := parseUsesURL(fmt.Sprint(use["name"]), urlStr)
+		if isLuaReference(expandFilePathVars(urlStr), use) {
 			luaModels = append(luaModels, use["name"].(string))
 			continue
 		}
@@ -571,7 +604,7 @@ func (c *ResolveCommand) updateAstUsesMetadata() {
 				continue
 			}
 
-			if err != nil || strings.HasPrefix(parsedUrl.Host, "github.") == false {
+			if strings.HasPrefix(parsedUrl.Host, "github.") == false {
 				continue
 			}
 
