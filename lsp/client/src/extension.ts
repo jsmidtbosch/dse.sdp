@@ -11,6 +11,7 @@ import * as fs from "fs";
 import { randomBytes } from "crypto";
 import { tmpdir } from "os";
 import { parse } from "./grammar/lib/parser/parsing";
+import { Channel, fsilLexer, Network, Simulation, UseItem, Uses } from "./grammar/lib/lexer/lexing";
 
 interface Node {
   id: number;
@@ -75,16 +76,23 @@ const daemonWorkspace = "/var/lib/docker/codespacemount/workspace";
 
 export function activate(context: vscode.ExtensionContext) {
   const diagnosticCollection = vscode.languages.createDiagnosticCollection("dse");
-  diagnosticCollection.clear();
-  context.subscriptions.push(diagnosticCollection);
-  vscode.workspace.onDidChangeTextDocument((event) => {
-    const document = event.document;
+  const referenceError = vscode.window.createTextEditorDecorationType({
+    color: new vscode.ThemeColor("editorError.foreground"),
+  });
+  const taskfileTexts = new Map<string, string>();
+
+  function highlightErrors(editor: vscode.TextEditor) {
+    if (editor.document.languageId !== "dse") return;
+    const diagnostics = diagnosticCollection.get(editor.document.uri) ?? [];
+    editor.setDecorations(referenceError, diagnostics.filter(d => d.code === "unresolved-reference").map(d => d.range));
+  }
+
+  function validateDocument(document: vscode.TextDocument) {
     if (document.languageId === "dse") {
-      const text = document.getText();
-      const diagnostics = parse(text);
-      diagnosticCollection.clear();
-      if (Array.isArray(diagnostics)) {
-        diagnosticCollection.set(document.uri, diagnostics.map(diagnostic => {
+      const parsed = parse(document.getText());
+      const diagnostics = referenceDiagnostics(document);
+      if (Array.isArray(parsed)) {
+        for (const diagnostic of parsed) {
           const message = [
             diagnostic.message,
             ...(diagnostic.expectedSyntax ?? []).map((syntax: string) => `Expected syntax: ${syntax}`),
@@ -98,11 +106,69 @@ export function activate(context: vscode.ExtensionContext) {
           const editorDiagnostic = new vscode.Diagnostic(range, message, diagnostic.severity);
           editorDiagnostic.code = diagnostic.code;
           editorDiagnostic.source = diagnostic.source;
-          return editorDiagnostic;
-        }));
+          diagnostics.push(editorDiagnostic);
+        }
       }
+      diagnosticCollection.set(document.uri, diagnostics);
+      vscode.window.visibleTextEditors.filter(editor => editor.document === document).forEach(highlightErrors);
     }
-  });
+  }
+
+  context.subscriptions.push(
+    diagnosticCollection,
+    referenceError,
+    vscode.window.onDidChangeVisibleTextEditors(editors => editors.forEach(highlightErrors)),
+    vscode.workspace.onDidOpenTextDocument(validateDocument),
+    vscode.workspace.onDidChangeTextDocument(({ document }) => validateDocument(document)),
+    vscode.workspace.onDidCloseTextDocument(document => diagnosticCollection.delete(document.uri)),
+    vscode.languages.registerHoverProvider("dse", {
+      provideHover(document, position) {
+        const declarations = usesDeclarations(document);
+        const variable = workflowVar(document, declarations, position.line);
+        if (variable?.range.contains(position)) {
+          // Vars missing from the Taskfile are reported as errors instead.
+          if (!variable.declared) return;
+          const contents = new vscode.MarkdownString();
+          if (variable.metadata) contents.appendCodeblock(variable.metadata, "yaml");
+          else contents.appendMarkdown(`No metadata available for \`${variable.name}\`.`);
+          return new vscode.Hover(contents, variable.range);
+        }
+        const ref = usesReference(document.lineAt(position.line));
+        if (!ref?.range.contains(position)) return;
+        const declaration = resolveUse(declarations, ref);
+        if (declaration) {
+          return new vscode.Hover(new vscode.MarkdownString().appendCodeblock(declaration.source, "dse"), ref.range);
+        }
+      },
+    }),
+    vscode.workspace.registerTextDocumentContentProvider("dse-taskfile", {
+      provideTextDocumentContent: uri => taskfileTexts.get(uri.toString()),
+    }),
+    vscode.languages.registerDefinitionProvider("dse", {
+      provideDefinition(document, position): vscode.LocationLink[] | undefined {
+        const declarations = usesDeclarations(document);
+        const ref = usesReference(document.lineAt(position.line));
+        if (ref?.range.contains(position)) {
+          const entry = resolveUse(declarations, ref);
+          return entry && [{ originSelectionRange: ref.range, targetUri: document.uri, targetRange: entry.range }];
+        }
+        const variable = workflowVar(document, declarations, position.line);
+        if (variable?.range.contains(position)) {
+          const { taskfile } = variable;
+          taskfileTexts.set(taskfile.uri.toString(), taskfile.text);
+          return [{ originSelectionRange: variable.range, targetUri: taskfile.uri, targetRange: new vscode.Range(variable.position, variable.position) }];
+        }
+        const workflow = workflowReference(document, declarations, position.line);
+        if (!workflow?.range.contains(position) || !workflow.provider?.taskfile) return;
+        const { taskfile } = workflow.provider;
+        const target = taskPosition(taskfile.text, workflow.name);
+        if (!target) return;
+        taskfileTexts.set(taskfile.uri.toString(), taskfile.text);
+        return [{ originSelectionRange: workflow.range, targetUri: taskfile.uri, targetRange: new vscode.Range(target, target) }];
+      },
+    }),
+  );
+  vscode.workspace.textDocuments.forEach(validateDocument);
 
   const extPath = vscode.extensions.getExtension("dse.dse")!.extensionPath;
 
@@ -420,6 +486,13 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Create the language client and start the client.
   client = new LanguageClient("dse", "DSE", serverOptions, clientOptions);
+  context.subscriptions.push(client.onNotification("dse/modelExports", (data: TaskfileExports) => {
+    const document = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === data.uri);
+    if (document) {
+      taskfileExports.set(document, data);
+      validateDocument(document);
+    }
+  }));
   // Start the client. This will also launch the server
   client.start();
 }
@@ -429,6 +502,184 @@ vscode.window.onDidCloseTerminal((closedTerminal) => {
     terminal = undefined;
   }
 });
+
+type Taskfile = { name: string; text: string };
+type TaskfileExports = { uri: string; models: Record<string, string[]>; tasks: Record<string, string[]>; taskfiles: Record<string, Taskfile> };
+const taskfileExports = new WeakMap<vscode.TextDocument, TaskfileExports>();
+type UseDeclaration = { name: string; source: string; range: vscode.Range; models?: string[]; tasks?: string[]; taskfile?: Taskfile & { uri: vscode.Uri } };
+type UseReference = { name: string; model: boolean; range: vscode.Range };
+
+function usesReference(line: vscode.TextLine): UseReference | undefined {
+  const model = /^(\s*model\s+[^\s#]+\s+)(?!external=|arch=|uid=)([^\s#]+)/.exec(line.text);
+  const match = model ?? /^(\s*(?:var|file|workflow)\s+[^\s#]+\s+uses\s+)([^\s#]+)/.exec(line.text);
+  if (!match) return;
+  return {
+    name: match[2],
+    model: !!model,
+    range: new vscode.Range(line.lineNumber, match[1].length, line.lineNumber, match[0].length),
+  };
+}
+
+function usesDeclarations(document: vscode.TextDocument) {
+  const declarations = new Map<string, UseDeclaration>();
+  const exportsBySource = taskfileExports.get(document);
+  let inUses = false;
+  for (let line = 0; line < document.lineCount; line++) {
+    const [token] = fsilLexer.tokenize(document.lineAt(line).text).tokens;
+    if (!token) continue;
+    if (!inUses) {
+      if (token.tokenType === Uses) inUses = true;
+      else if (![Simulation, Channel, Network].includes(token.tokenType)) break;
+      continue;
+    }
+    if (token.tokenType !== UseItem) break;
+    const { use_item, link, version, path } = token.payload;
+    const source = token.image.split(/\s+(?:user=|token=|#)/, 1)[0].trim();
+    const lua = /\.lua$/i.test(link.value) || /\.lua$/i.test(path.value);
+    const key = `${link.value} ${version.value}`;
+    const models = lua ? [use_item.value] : exportsBySource?.models[key];
+    const tasks = exportsBySource?.tasks[key];
+    const taskfile = exportsBySource?.taskfiles[key];
+    const start = document.lineAt(line).text.indexOf(use_item.value);
+    declarations.set(use_item.value, {
+      name: use_item.value,
+      source,
+      range: new vscode.Range(line, start, line, start + use_item.value.length),
+      models,
+      tasks,
+      taskfile: taskfile && {
+        ...taskfile,
+        uri: vscode.Uri.from({ scheme: "dse-taskfile", path: `/${link.value.replace(/^\w+:\/\/([^@/]*@)?/, "")}/${version.value}/${taskfile.name}` }),
+      },
+    });
+  }
+  return declarations;
+}
+
+function resolveUse(declarations: Map<string, UseDeclaration>, ref: UseReference) {
+  if (!ref.model) return declarations.get(ref.name);
+  for (const entry of declarations.values()) {
+    if (entry.models?.includes(ref.name)) return entry;
+  }
+  // Only fall back to the closest dotted parent when its exports are unknown.
+  let name = ref.name;
+  while (!declarations.has(name) && name.includes(".")) {
+    name = name.slice(0, name.lastIndexOf("."));
+  }
+  const entry = declarations.get(name);
+  return entry?.models ? undefined : entry;
+}
+
+function workflowReference(document: vscode.TextDocument, declarations: Map<string, UseDeclaration>, line: number) {
+  const workflow = /^(\s*workflow\s+)([^\s#]+)(?:\s+uses\s+([^\s#]+))?\s*(?:#.*)?$/.exec(document.lineAt(line).text);
+  if (!workflow) return;
+  const [, prefix, name, uses] = workflow;
+  // Without an explicit `uses`, a workflow is provided by the enclosing model.
+  let owner = line;
+  while (!uses && owner > 0) {
+    if (/^\s*(?:model|stack|simulation)\b/.test(document.lineAt(--owner).text)) break;
+  }
+  const ref = usesReference(document.lineAt(owner));
+  return {
+    name,
+    range: new vscode.Range(line, prefix.length, line, prefix.length + name.length),
+    provider: ref && (uses || ref.model) ? resolveUse(declarations, ref) : undefined,
+  };
+}
+
+function taskPosition(text: string, task: string) {
+  const lines = text.split(/\r?\n/);
+  const tasks = lines.findIndex(line => /^tasks\s*:/.test(line));
+  const indent = lines.slice(tasks + 1).find(line => /^ +[^\s#]/.test(line))?.search(/\S/);
+  const key = new RegExp(`^ {${indent}}(["']?)${task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\1\\s*:(?:\\s|$)`);
+  const line = lines.findIndex((text, index) => index > tasks && key.test(text));
+  if (tasks >= 0 && line >= 0) return new vscode.Position(line, indent!);
+}
+
+// Lines nested below the YAML entry on `parent`, ignoring blank and comment lines.
+function nestedLines(lines: string[], parent: number) {
+  const indent = lines[parent].search(/\S/);
+  const nested: number[] = [];
+  for (let line = parent + 1; line < lines.length; line++) {
+    if (!/^\s*[^\s#]/.test(lines[line])) continue;
+    if (lines[line].search(/\S/) <= indent) break;
+    nested.push(line);
+  }
+  return nested;
+}
+
+function childEntry(lines: string[], parent: number, key: string) {
+  const nested = nestedLines(lines, parent);
+  const indent = nested.length ? lines[nested[0]].search(/\S/) : 0;
+  return nested.find(line => lines[line].search(/\S/) === indent && /^\s*(["']?)(.*?)\1\s*:(?:\s|$)/.exec(lines[line])?.[2] === key);
+}
+
+// Locates a task var in a Taskfile: its `metadata.vars` entry (returned as YAML), else its own `vars` entry, else the task (not `declared`).
+function taskVar(text: string, task: string, name: string) {
+  const start = taskPosition(text, task);
+  if (!start) return;
+  const lines = text.split(/\r?\n/);
+  const find = (...keys: string[]) =>
+    keys.reduce<number | undefined>((line, key) => line === undefined ? undefined : childEntry(lines, line, key), start.line);
+  const metadata = find("metadata", "vars", name);
+  const line = metadata ?? find("vars", name) ?? start.line;
+  const position = new vscode.Position(line, lines[line].search(/\S/));
+  const declared = line !== start.line;
+  if (metadata === undefined) return { position, declared };
+  const nested = nestedLines(lines, metadata);
+  // Drop the entry's own indentation, keeping the inner one.
+  const entry = lines
+    .slice(metadata, (nested.length ? nested[nested.length - 1] : metadata) + 1)
+    .map(row => row.replace(/^ +/, spaces => spaces.slice(position.character)));
+  return { position, declared, metadata: entry.join("\n") };
+}
+
+function workflowVar(document: vscode.TextDocument, declarations: Map<string, UseDeclaration>, line: number) {
+  const match = /^(\s*var\s+)([^\s#]+)/.exec(document.lineAt(line).text);
+  if (!match) return;
+  // The vars of a workflow directly follow its `workflow` line.
+  let owner = line - 1;
+  while (owner >= 0 && /^\s*(?:var\s|#|$)/.test(document.lineAt(owner).text)) owner--;
+  const workflow = owner >= 0 ? workflowReference(document, declarations, owner) : undefined;
+  const provider = workflow?.provider;
+  if (!workflow || !provider?.taskfile) return;
+  const variable = taskVar(provider.taskfile.text, workflow.name, match[2]);
+  const range = new vscode.Range(line, match[1].length, line, match[1].length + match[2].length);
+  return variable && { ...variable, name: match[2], range, workflow: workflow.name, provider: provider.name, taskfile: provider.taskfile };
+}
+
+function referenceDiagnostics(document: vscode.TextDocument): vscode.Diagnostic[] {
+  const declarations = usesDeclarations(document);
+  const diagnostics: vscode.Diagnostic[] = [];
+
+  function report(range: vscode.Range, message: string) {
+    const diagnostic = new vscode.Diagnostic(range, message, vscode.DiagnosticSeverity.Error);
+    diagnostic.code = "unresolved-reference";
+    diagnostics.push(diagnostic);
+  }
+
+  for (let line = 0; line < document.lineCount; line++) {
+    const variable = workflowVar(document, declarations, line);
+    if (variable && !variable.declared) {
+      report(variable.range, `Var '${variable.name}' was not found in the metadata.vars or vars of workflow '${variable.workflow}' in the Taskfile for '${variable.provider}'.`);
+    }
+
+    const ref = usesReference(document.lineAt(line));
+    if (ref && !resolveUse(declarations, ref)) {
+      report(ref.range, ref.model
+        ? `Model '${ref.name}' is not provided by any entry in the uses section.`
+        : `'${ref.name}' is not declared in the uses section.`);
+      continue;
+    }
+
+    const workflow = workflowReference(document, declarations, line);
+    const provider = workflow?.provider;
+    if (workflow && provider?.tasks && !provider.tasks.includes(workflow.name)) {
+      report(workflow.range, `Workflow '${workflow.name}' was not found in the Taskfile for '${provider.name}'.`);
+    }
+  }
+  return diagnostics;
+}
 
 function waitForFile(path: string, callback: () => void, interval = 1000) {
   let hasRun = false;

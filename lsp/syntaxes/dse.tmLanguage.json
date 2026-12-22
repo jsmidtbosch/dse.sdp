@@ -7,6 +7,18 @@
             "include": "#comments"
         },
         {
+            "include": "#usesDeclarations"
+        },
+        {
+            "include": "#modelReference"
+        },
+        {
+            "include": "#workflow"
+        },
+        {
+            "include": "#usesReference"
+        },
+        {
             "include": "#keywords"
         },
         {
@@ -21,6 +33,58 @@
                     "match": "\\s*#.*"
                 }
             ]
+        },
+        "usesDeclarations": {
+            "begin": "^\\s*(uses)(?=\\s*(?:#|$))",
+            "beginCaptures": { "1": { "name": "keyword.control.dse" } },
+            "end": "^(?=\\s*(?:(?:model|stack|var|envar|file|workflow|annotation|channel|network|simulation)\\s|--))",
+            "patterns": [
+                { "include": "#comments" },
+                {
+                    "match": "^\\s*([^\\s#]+)(?=\\s+\\S+[./]\\S+)",
+                    "captures": { "1": { "name": "entity.name.type.dse" } }
+                },
+                { "include": "#keywords" }
+            ]
+        },
+        "modelReference": {
+            "match": "^\\s*(model)\\s+[^\\s#]+\\s+(?!external=|arch=|uid=)([^\\s#]+)",
+            "captures": {
+                "1": { "name": "keyword.control.dse" },
+                "2": { "name": "entity.name.type.dse" }
+            }
+        },
+        "workflow": {
+            "begin": "^\\s*(workflow)\\s+([^\\s#]+)(?:\\s+(uses)\\s+([^\\s#]+))?",
+            "beginCaptures": {
+                "1": { "name": "keyword.control.dse" },
+                "2": { "name": "entity.name.function.dse" },
+                "3": { "name": "keyword.control.dse" },
+                "4": { "name": "entity.name.type.dse" }
+            },
+            "end": "^(?=\\s*[^\\s#])(?!\\s*var\\s)",
+            "patterns": [
+                { "include": "#comments" },
+                { "include": "#workflowVar" },
+                { "include": "#keywords" }
+            ]
+        },
+        "workflowVar": {
+            "match": "^\\s*(var)\\s+([^\\s#]+)(?:\\s+(uses)\\s+([^\\s#]+))?",
+            "captures": {
+                "1": { "name": "keyword.control.dse" },
+                "2": { "name": "variable.parameter.dse" },
+                "3": { "name": "keyword.control.dse" },
+                "4": { "name": "entity.name.type.dse" }
+            }
+        },
+        "usesReference": {
+            "match": "^\\s*(var|file)\\s+[^\\s#]+\\s+(uses)\\s+([^\\s#]+)",
+            "captures": {
+                "1": { "name": "keyword.control.dse" },
+                "2": { "name": "keyword.control.dse" },
+                "3": { "name": "entity.name.type.dse" }
+            }
         },
         "keywords": {
             "patterns": [

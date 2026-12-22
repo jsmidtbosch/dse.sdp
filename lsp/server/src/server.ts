@@ -26,11 +26,14 @@ import { exec } from "child_process";
 const isCodespace =
   process.env.CODESPACES === "true" || process.env.GITHUB_CODESPACES === "true";
 const isRemoteSSH = !!process.env.SSH_CONNECTION; 
+// Local VS Code on Windows: the server runs on Windows and reaches WSL via `wsl` and the local proxy.
+// In WSL, Codespaces and Remote-SSH the server runs on Linux.
+const isLocalWindows = process.platform === "win32" && !isCodespace && !isRemoteSSH;
 
 const proxyUrl =
-  isCodespace || isRemoteSSH
-    ? process.env.https_proxy
-    : "http://localhost:3129";
+  process.env.https_proxy ||
+  process.env.HTTPS_PROXY ||
+  (isLocalWindows ? "http://localhost:3129" : undefined);
 const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
 
 // Create a connection for the server, using Node's IPC as a transport.
@@ -47,7 +50,7 @@ let uses_items: { [key: string]: any } = { repos: {}, files: {} };
 let architectures: any[] = [];
 let yamlData: any;
 let workflowNames: any;
-let lastUsesSignature = "";
+const lastUsesSignature = new WeakMap<TextDocument, string>();
 
 // Create a simple text document manager.
 const documents: TextDocuments<TextDocument> = new TextDocuments(TextDocument);
@@ -59,9 +62,9 @@ let ghePat = "";
 let gheTokenPromise: Promise<void> | null = null;
 
 function ensureGheToken(): Promise<void> {
-  if (isCodespace || isRemoteSSH) {
+  if (!isLocalWindows) {
     ghePat = process.env.GHE_TOKEN || "";  // Store the env var directly
-    console.log("[INFO] ghePat:", ghePat);
+    console.log("[INFO] GHE_TOKEN set:", ghePat !== "");
     return Promise.resolve();
   }
   if (gheTokenPromise) {
@@ -311,7 +314,7 @@ function taskFileParser(yamlData: any, model: any) {
   }
 }
 
-function setDiagnostics(repoUrlAndVersion: { [key: string]: any }, textDocument: TextDocument, diagnostics: Diagnostic[], seen: Set<string>, err_type: string) {
+function setDiagnostics(repoUrlAndVersion: { [key: string]: any }, textDocument: TextDocument, diagnostics: Diagnostic[], seen: Set<string>, err_type: string, detail = "") {
   const text = textDocument.getText();
   let url = repoUrlAndVersion['link'];
   let escapedUrl = url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "\\s+v\\d.*";
@@ -331,7 +334,10 @@ function setDiagnostics(repoUrlAndVersion: { [key: string]: any }, textDocument:
         message = `Repo does not have associated metadata.\nRepo: ${url}\nVersion: ${repoUrlAndVersion['version']}`;
         severity = DiagnosticSeverity.Error;
       } else if (err_type === "404") {
-        message = `404 Not Found: The repository or Taskfile could not be located.\nPlease check if the URL is correct:\n${url}`;
+        message = `404 Not Found: The repository or Taskfile could not be located.\nPlease check if the URL and version are correct:\nRepo: ${url}\nVersion: ${repoUrlAndVersion['version']}`;
+        severity = DiagnosticSeverity.Error;
+      } else if (err_type === "fetch") {
+        message = `Could not fetch the Taskfile: ${detail}\nRepo: ${url}\nVersion: ${repoUrlAndVersion['version']}`;
         severity = DiagnosticSeverity.Error;
       } else {
         message = `Please check if the URL is correct:\n${url}`;
@@ -423,7 +429,7 @@ async function fetchViaCurl(
 ): Promise<{ statusCode: number; data: string }> {
 
   return new Promise((resolve, reject) => {
-    const shellCmd = isCodespace || isRemoteSSH ? "bash -il" : "wsl bash -il";
+    const shellCmd = isLocalWindows ? "wsl bash -il" : "bash -il";
     const cmd = `${shellCmd} -c "curl -s -L -w '__STATUS__%{http_code}' '${url}'"`;
 
     exec(
@@ -444,6 +450,17 @@ async function fetchViaCurl(
           stdout.substring(idx + marker.length).trim()
         );
 
+        if (statusCode === 0) {
+          // err.message is not used: it contains the curl command line, including the token.
+          reject(new Error(`curl could not connect (exit code ${err?.code ?? "unknown"})`));
+          return;
+        }
+
+        if (statusCode !== 200) {
+          resolve({ statusCode, data: "" });
+          return;
+        }
+
         // Remove status marker from output
         let data = stdout.substring(0, idx);
 
@@ -456,10 +473,6 @@ async function fetchViaCurl(
         }
 
         data = yamlMatch[0];
-
-        if (err && statusCode === 0) {
-          console.log("Exec Error:", err);
-        }
 
         resolve({
           statusCode,
@@ -612,6 +625,7 @@ function getDocumentSettings(resource: string): Thenable<ExampleSettings> {
 // Only keep settings for open documents
 documents.onDidClose((e) => {
   documentSettings.delete(e.document.uri);
+  latestFetchRun.delete(e.document.uri);
 });
 
 connection.languages.diagnostics.on(async (params) => {
@@ -630,7 +644,15 @@ connection.languages.diagnostics.on(async (params) => {
 });
 
 
-async function fetchTaskfile(repo: { [key: string]: any }): Promise<{ statusCode: number; data: string; fileName: string } | null> {
+type TaskfileFetchResult =
+  | { ok: true; statusCode: number; data: string; fileName: string }
+  | { ok: false; errType: "404" | "fetch"; detail: string };
+
+// Returns null when there is nothing to check (release assets have no Taskfile).
+async function fetchTaskfile(repo: { [key: string]: any }): Promise<TaskfileFetchResult | null> {
+  if (String(repo["link"]).includes("/releases/download/")) {
+    return null;
+  }
   const taskfileNames = [
     "Taskfile.sdp.yaml",
     "Taskfile.sdp.yml",
@@ -639,44 +661,82 @@ async function fetchTaskfile(repo: { [key: string]: any }): Promise<{ statusCode
   ];
   await ensureGheToken();
 
+  const failures: string[] = [];
   for (const taskfileName of taskfileNames) {
     try {
       const taskfile_git_raw_url: string = gen_git_raw_url(repo, taskfileName);
-      if (taskfile_git_raw_url == "") { //returning "" if GHE_TOKEN not available in codespace(boschdevcloud) or is git release url 
-        continue;
+      if (taskfile_git_raw_url == "") { //returning "" if GHE_TOKEN not available (boschdevcloud)
+        return { ok: false, errType: "fetch", detail: "GHE_TOKEN is not set." };
       }
       const result = await fetchGitHubRawFile(taskfile_git_raw_url);
       if (result.statusCode === 200) {
         console.log(`[FETCH][SUCCESS] ${taskfileName} (${result.statusCode}) from ${repo["link"]}`);
-        return { ...result, fileName: taskfileName };
+        return { ok: true, ...result, fileName: taskfileName };
       }
+      failures.push(`HTTP ${result.statusCode}`);
     } catch (error) {
-      continue;
+      failures.push(String((error as Error)?.message ?? error));
     }
   }
 
   // All attempts failed
   console.log("Could not fetch any taskfile variant from remote repository, URL : ", repo["link"], ", TAG : ", repo["version"]);
-  return null;
+  // Usually only one Taskfile variant exists, so 404s for the others are expected; report any other failure.
+  const otherFailures = Array.from(new Set(failures.filter((failure) => failure !== "HTTP 404")));
+  if (otherFailures.length === 0) {
+    return { ok: false, errType: "404", detail: "" };
+  }
+  let detail = otherFailures.join("; ");
+  if (ghePat) {
+    detail = detail.split(ghePat).join("[REDACTED]");
+  }
+  return { ok: false, errType: "fetch", detail };
 }
+
+// Latest fetch run per document, so results of an older run cannot overwrite newer diagnostics.
+const latestFetchRun: Map<string, number> = new Map();
+let fetchRunCounter = 0;
 
 function fetchGitData(uses_items: { [key: string]: any }, textDocument: TextDocument) {
   const diagnostics: Diagnostic[] = [];
+  const models: Record<string, string[]> = {};
+  const tasks: Record<string, string[]> = {};
+  const taskfiles: Record<string, { name: string; text: string }> = {};
   const seen = new Set<string>();
+  const runId = ++fetchRunCounter;
+  latestFetchRun.set(textDocument.uri, runId);
+  const isStale = () => latestFetchRun.get(textDocument.uri) !== runId;
+  function publish() {
+    const uri = textDocument.uri;
+    connection.sendNotification("dse/modelExports", { uri, models, tasks, taskfiles });
+    connection.sendDiagnostics({ uri, diagnostics });
+  }
   let remaining = Object.keys(uses_items["repos"] || {}).length;
+  if (remaining === 0) publish();
   for (let repo in uses_items["repos"] || {}) {
 
     fetchTaskfile(uses_items["repos"][repo])
       .then((result) => {
-        if (result && result.statusCode === 200) {
+        if (isStale() || result === null) {
+          return;
+        }
+        if (result.ok) {
           const parsed = yaml.load(result.data);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const yamlData = parsed as { [key: string]: any };
+            const { link, version } = uses_items.repos[repo];
+            const source = `${link} ${version}`;
+            if (yamlData.tasks && typeof yamlData.tasks === "object" && !Array.isArray(yamlData.tasks)) {
+              tasks[source] = Object.keys(yamlData.tasks);
+              taskfiles[source] = { name: result.fileName, text: result.data };
+            }
+            if (yamlData.metadata) {
+              models[source] = Object.keys(yamlData.metadata.models ?? {});
+            }
             parseTaskfile(yamlData, repo, uses_items["repos"][repo], textDocument, diagnostics, seen);
           }
-        } else if (!result) {
-          // None of the taskfile variants were found
-          setDiagnostics(uses_items["repos"][repo], textDocument, diagnostics, seen, "404");
+        } else {
+          setDiagnostics(uses_items["repos"][repo], textDocument, diagnostics, seen, result.errType, result.detail);
         }
       })
       .catch((error) => {
@@ -685,12 +745,7 @@ function fetchGitData(uses_items: { [key: string]: any }, textDocument: TextDocu
       })
       .finally(() => {
         remaining--;
-        if (remaining === 0) {
-          connection.sendDiagnostics({
-            uri: textDocument.uri,
-            diagnostics,
-          });
-        }
+        if (remaining === 0 && !isStale()) publish();
       });
   }
 }
@@ -778,56 +833,29 @@ async function getSelectedModelName(
 async function getUsesItems(textDocument: TextDocument) {
   uses_items = { repos: {}, files: {} };
   const text = textDocument.getText();
-  const uses_pattern = /\b(uses)\b/g;
   const uses_item_pattern =
     /^[ \t]*(\S+)([ ]+(?:(?:https\:\/\/\S+)|(?:\S+\.\S+)|(?:\S+\/\S+)))([ ]+v\d+(?:\.\d+)*)?(?:[ ]+(path\=\S+))?(?:[ ]+(user\=\S+))?(?:[ ]+(token\=\S+))?\s*(?:\#.*)?$/;
-  let usesMatch: RegExpExecArray | null;
   let usesFlag = false;
 
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i];
-
-    usesMatch = uses_pattern.exec(line);
-    if (usesMatch) {
-      usesFlag = true;
+  for (const rawLine of text.split("\n")) {
+    const line = stripInlineComment(rawLine).trim();
+    if (!line) continue;
+    if (!usesFlag) {
+      usesFlag = line === "uses";
       continue;
     }
-
-    if (usesFlag && line.trim() != "") {
-      let uses_items_match = uses_item_pattern.exec(line);
-      if (uses_items_match !== null) {
-        let repo = uses_items_match[1];
-        let git_link = uses_items_match[2];
-        let version = "";
-        if (uses_items_match[3] !== undefined) {
-          version = uses_items_match[3];
-        }
-        let link_pattern = /^\s*https\:\/\/(\{\{\.\S+\}\}\@)?github\.(?:boschdevcloud\.)?com\/(\S+)\/(\S+)$/;
-        let link_match = link_pattern.exec(git_link);
-
-        if (link_match) {
-          uses_items["repos"][repo] = {
-            link: git_link.trim(),
-            version: version.trim(),
-          };
-        } else {
-          uses_items["files"][repo] = {
-            link: git_link.trim(),
-            version: version.trim(),
-          };
-        }
-      }
-    } else {
-      usesFlag = false;
-    }
+    const match = uses_item_pattern.exec(line);
+    if (!match) break;
+    const link = match[2].trim();
+    const isRepo = /^https:\/\/(\{\{\.\S+\}\}@)?github\.(?:boschdevcloud\.)?com\/\S+\/\S+$/.test(link);
+    uses_items[isRepo ? "repos" : "files"][match[1]] = { link, version: (match[3] ?? "").trim() };
   }
   const signature = createUsesSignature(uses_items);
-  if (signature === lastUsesSignature) {
+  if (signature === lastUsesSignature.get(textDocument)) {
     return;
   }
   console.log("[USES] Refreshing Taskfiles.");
-  lastUsesSignature = signature;
+  lastUsesSignature.set(textDocument, signature);
   fetchGitData(uses_items, textDocument);
 }
 
